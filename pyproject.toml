@@ -12,7 +12,8 @@ dependencies = [
     "pyyaml>=6.0",
     "pyrealsense2>=2.59",
     "torch>=2.15",
-    "torchvision>=0.29"
+    "torchvision>=0.29",
+    "matplotlib>=3.10"
 ]
 
 [tool.setuptools.packages.find]
