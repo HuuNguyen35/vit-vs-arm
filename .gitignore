@@ -231,3 +231,6 @@ data/*
 *.pth
 .venv/
 experiments/**/raw/
+
+# Claude Code local notes
+CLAUDE.md
