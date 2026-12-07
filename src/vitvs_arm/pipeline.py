@@ -47,6 +47,8 @@ from vitvs_arm.ibvs.controller import (
 
 @dataclass
 class PipelineConfig:
+    """Tunable settings for the DINOv2 front end, IBVS controller and safety limits."""
+
     # DINOv2 (paper defaults: ViT-S/14, 308 x 308, layer 11, binning beta = 1)
     input_size: int = 308
     patch_size: int = 14
@@ -64,29 +66,35 @@ class PipelineConfig:
     max_condition: float = 1000.0
     min_features: int = 3
 
-    # Converged when the median pixel distance between matched features stays
-    # within goal_patches patches for goal_frames consecutive valid frames.
-    # Matches move in whole-patch steps (~29 x 22 px at 640 x 480), so the
-    # margin is set in patches; 1.5 also accepts a one-patch diagonal offset.
+    # Converged when the median distance between matched features stays within
+    # goal_patches for goal_frames consecutive valid frames. Distance is
+    # measured in patches per axis because a patch is ~29 x 22 px at 640 x 480;
+    # 1.5 also accepts a one-patch diagonal offset.
     goal_patches: float = 1.5
     goal_frames: int = 5
+
+    # Seed for the random choice of matches; None = different every run
+    seed: Optional[int] = None
 
     @property
     def grid_w(self):
         return self.input_size // self.patch_size
 
-    def goal_px(self, image_width):
-        """Goal margin in native pixels (1.5 * 14 * 640 / 308 = 43.6 px)."""
-        return self.goal_patches * self.patch_size * image_width / self.input_size
+    def patch_size_px(self, image_wh):
+        """Size (w, h) of one patch in native pixels, e.g. (29.1, 21.8) at 640 x 480."""
+        scale = self.patch_size / self.input_size
+        return image_wh[0] * scale, image_wh[1] * scale
 
 
 @dataclass
 class StepResult:
+    """Outcome and diagnostics of one pipeline step."""
+
     v: torch.Tensor                       # (6, 1) command after EMA; zero if not valid or converged
     valid: bool
     reason: str = ""
     converged: bool = False               # at goal: v = 0, stop servoing
-    pixel_error: float = float("nan")     # median px distance of matched features with valid depth
+    patch_error: float = float("nan")     # median distance (patches) of matched features with valid depth
     seq: int = 0
     frame_number: Optional[int] = None
     timestamp_ms: Optional[float] = None
@@ -105,6 +113,8 @@ class StepResult:
 
 @dataclass
 class RotationEstimate:
+    """Result of the initial rotation search."""
+
     angle_deg: int            # rotate the camera about +z (optical axis) by this angle
     mean_scores: list         # mean similarity per candidate, order ROTATION_ANGLES
     valid_counts: list        # mutual matches per candidate
@@ -120,7 +130,8 @@ def select_device():
 
 
 class IBVSPipeline:
-    """
+    """Turns a desired image and live RGB-D frames into camera velocity commands.
+
     Usage:
         pipe = IBVSPipeline(PipelineConfig(), cam.get_intrinsics())
         pipe.set_desired(desired_bgr)
@@ -142,10 +153,18 @@ class IBVSPipeline:
         self._last_frame_number = None
         self._seq = 0
 
+        self._generator = None
+        if config.seed is not None:
+            self._generator = torch.Generator(device=self.device).manual_seed(config.seed)
+
     # Desired image
 
     def set_desired(self, color_bgr):
-        """Extract and cache desired features. color_bgr: (H, W, 3) uint8 BGR."""
+        """Cache the desired image's features and reset the servo state.
+
+        Args:
+            color_bgr: (H, W, 3) uint8 BGR desired image.
+        """
         self._desired_features = self.extract(color_bgr)
         self._desired_wh = (color_bgr.shape[1], color_bgr.shape[0])
         self.reset()
@@ -157,14 +176,14 @@ class IBVSPipeline:
     # Stages
 
     def extract(self, color_bgr):
-        """BGR image -> (1, grid_w^2, D) binned DINOv2 descriptors."""
+        """Return binned DINOv2 descriptors, shape (1, grid_w^2, D), for a BGR image."""
         cfg = self.config
         img = preprocess_image(color_bgr, self.device, size=(cfg.input_size, cfg.input_size))
         patches = extract_features(self.model, img)
         return apply_feature_binning(patches, grid_w=cfg.grid_w, beta=cfg.beta)
 
     def patches_to_native(self, indices, image_wh):
-        """Patch indices (N,) -> (N, 2) [u, v] pixels in an image of size (W, H)."""
+        """Map patch indices (N,) to (N, 2) [u, v] pixel centers in an image of size image_wh = (W, H)."""
         cfg = self.config
         row, col = patch2grid(indices, grid_width=cfg.grid_w)
         x, y = grid2pixel(row, col, patch_size=cfg.patch_size)
@@ -176,11 +195,17 @@ class IBVSPipeline:
         )
 
     def match_dino(self, color_bgr):
-        """Current BGR image -> (desired_px, current_px) native pixels, same order."""
+        """Match the current BGR image to the desired one with DINOv2 features.
+
+        Returns:
+            Tuple (desired_px, current_px), each (N, 2) CPU tensors of native
+            pixels [u, v], row i of one matching row i of the other.
+        """
         current_features = self.extract(color_bgr)
 
         desired_idx, current_idx, _ = match_features(
-            self._desired_features, current_features, grid_w=self.config.grid_w
+            self._desired_features, current_features,
+            grid_w=self.config.grid_w, generator=self._generator,
         )
 
         current_wh = (color_bgr.shape[1], color_bgr.shape[0])
@@ -189,10 +214,20 @@ class IBVSPipeline:
         return desired_px.cpu(), current_px.cpu()
 
     def compute_velocity(self, desired_px, current_px, depth_frame, result):
-        """
-        Shared IBVS back end for any matcher (DINOv2 or ORB).
-        Fills diagnostics in `result`; returns the limited velocity (6, 1)
-        or raises ValueError with the failure reason.
+        """Shared IBVS back end for any matcher (DINOv2 or ORB): matches to limited velocity.
+
+        Args:
+            desired_px: (N, 2) native pixels in the desired image.
+            current_px: (N, 2) native pixels in the current image.
+            depth_frame: Depth image aligned to the current color image.
+            result: StepResult whose diagnostic fields are filled in place.
+
+        Returns:
+            (6, 1) float64 velocity after the norm limits, before the EMA.
+
+        Raises:
+            ValueError: If there are too few matches or valid depths, or the
+                controller rejects the interaction matrix.
         """
         cfg = self.config
         K = self.intrinsics
@@ -237,10 +272,15 @@ class IBVSPipeline:
     # Loop
 
     def step(self, frame):
-        """
-        One IBVS iteration on a camera Frame (color BGR, aligned depth_frame,
-        frame_number, timestamp_ms). Never raises for bad data: returns
-        valid=False with zero velocity and a reason.
+        """Run one IBVS iteration on a camera Frame (color, depth_frame, frame_number, timestamp_ms).
+
+        Bad data does not raise: the result has valid=False, zero velocity and a reason.
+
+        Returns:
+            StepResult with the EMA-smoothed command in `v`.
+
+        Raises:
+            RuntimeError: If set_desired() has not been called.
         """
         if not self.has_desired:
             raise RuntimeError("Call set_desired() before step()")
@@ -256,41 +296,20 @@ class IBVSPipeline:
             timestamp_ms=getattr(frame, "timestamp_ms", None),
         )
 
-        try:
-            # Freshness: never act twice on the same frame
-            if (
-                result.frame_number is not None
-                and self._last_frame_number is not None
-                and result.frame_number <= self._last_frame_number
-            ):
-                raise ValueError(f"stale frame ({result.frame_number})")
+        # Freshness: never act twice on the same frame. A stale frame gives STOP
+        # but keeps the EMA and goal count, since nothing new was measured.
+        if result.frame_number is not None:
+            if self._last_frame_number is not None and result.frame_number <= self._last_frame_number:
+                result.reason = f"stale frame ({result.frame_number})"
+                result.latency_ms = (time.perf_counter() - t0) * 1000.0
+                return result
             self._last_frame_number = result.frame_number
 
+        try:
             desired_px, current_px = self.match_dino(frame.color)
             v = self.compute_velocity(desired_px, current_px, frame.depth_frame, result)
             result.valid = True
-
-            # Goal check: median matched-feature distance within the margin
-            result.pixel_error = self.median_pixel_error(result)
-            if result.pixel_error <= self.config.goal_px(frame.color.shape[1]):
-                self._goal_count += 1
-            else:
-                self._goal_count = 0
-
-            if self._goal_count >= self.config.goal_frames:
-                # Converged: zero velocity; EMA cleared so no motion carries over
-                self._v_prev = None
-                result.v = torch.zeros(6, 1, dtype=torch.float64)
-                result.converged = True
-            else:
-                # EMA: first valid velocity passes through (as in the ref code)
-                if self._v_prev is None:
-                    v_smooth = v
-                else:
-                    v_smooth = velocity_stabilization(v, self._v_prev, self.config.alpha)
-
-                self._v_prev = v_smooth
-                result.v = v_smooth
+            self._apply_goal_and_ema(v, result, (frame.color.shape[1], frame.color.shape[0]))
 
         except (ValueError, RuntimeError) as exc:
             # Stop output bypasses EMA and clears its state
@@ -302,27 +321,72 @@ class IBVSPipeline:
         result.latency_ms = (time.perf_counter() - t0) * 1000.0
         return result
 
+    def _apply_goal_and_ema(self, v, result, image_wh):
+        """Update the goal counter, then set result.v to zero (converged) or the EMA output."""
+        cfg = self.config
+
+        # Goal check: median matched-feature distance within the margin
+        result.patch_error = self.median_patch_error(result, cfg.patch_size_px(image_wh))
+        if result.patch_error <= cfg.goal_patches:
+            self._goal_count += 1
+        else:
+            self._goal_count = 0
+
+        if self._goal_count >= cfg.goal_frames:
+            # Converged: zero velocity; EMA cleared so no motion carries over
+            self._v_prev = None
+            result.v = torch.zeros(6, 1, dtype=torch.float64)
+            result.converged = True
+            return
+
+        # EMA: first valid velocity passes through (as in the ref code)
+        if self._v_prev is None:
+            v_smooth = v
+        else:
+            v_smooth = velocity_stabilization(v, self._v_prev, cfg.alpha)
+
+        self._v_prev = v_smooth
+        result.v = v_smooth
+
     def reset(self):
         """Clear EMA and goal state (after a stop, a new desired image, or before a run)."""
         self._v_prev = None
         self._goal_count = 0
 
+    def start_run(self):
+        """Reset before a new servo run, including the frame-number check
+        (the camera's frame counter can restart between runs)."""
+        self.reset()
+        self._last_frame_number = None
+
     @staticmethod
-    def median_pixel_error(result):
-        """Median distance (px) between matched desired and current points with valid depth."""
+    def median_patch_error(result, patch_wh):
+        """Median distance between matched points with valid depth, in patches (NaN if none).
+
+        Offsets are divided per axis by patch_wh = (w, h) in pixels before taking the norm.
+        """
         if result.desired_px is None or result.valid_mask is None or result.n_valid == 0:
             return float("nan")
-        d = torch.linalg.vector_norm(result.current_px - result.desired_px, dim=1)
+        offset = (result.current_px - result.desired_px) / torch.tensor(patch_wh)
+        d = torch.linalg.vector_norm(offset, dim=1)
         return d[result.valid_mask].median().item()
 
     # Initial rotation compensation (run once before the loop)
 
     def estimate_rotation(self, color_bgr):
-        """
-        Best digital rotation of the current image against the cached desired
-        features. Returns a RotationEstimate; the arm then rotates the camera
-        about its optical axis by angle_deg. Raises RuntimeError if no
-        candidate has enough matches.
+        """Find the digital rotation of the current image that best matches the desired features.
+
+        The arm should then rotate the camera about its optical axis by angle_deg.
+
+        Args:
+            color_bgr: (H, W, 3) uint8 BGR current image.
+
+        Returns:
+            RotationEstimate for the best candidate angle.
+
+        Raises:
+            RuntimeError: If set_desired() has not been called, or (from the
+                rotation search) no candidate has enough matches.
         """
         if not self.has_desired:
             raise RuntimeError("Call set_desired() before estimate_rotation()")

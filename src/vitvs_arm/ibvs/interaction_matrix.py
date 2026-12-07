@@ -1,30 +1,48 @@
 import torch
 
 def compute_feature_error(desired_points, current_points):
+    """Compute the feature error e = current - desired as one interleaved column.
+
+    Args:
+        desired_points: (N, 2) normalized image coordinates.
+        current_points: (N, 2) normalized image coordinates, same order as desired.
+
+    Returns:
+        (2N, 1) error ordered [x1, y1, x2, y2, ...].
+
+    Raises:
+        ValueError: If desired_points is not (N, 2) or the shapes differ.
+    """
+
+    if desired_points.ndim != 2 or desired_points.shape[1] != 2:
+        raise ValueError(f"points must be (N, 2), got {tuple(desired_points.shape)}")
+    if current_points.shape != desired_points.shape:
+        raise ValueError(
+            f"shape mismatch: desired {tuple(desired_points.shape)}, current {tuple(current_points.shape)}"
+        )
 
     error = (current_points - desired_points).reshape(-1, 1)
 
     return error
 
 def interaction_matrix(current_points, depths):
+    """Build the point-feature interaction matrix from current points and depths.
+
+    Columns follow the camera velocity order [vx, vy, vz, wx, wy, wz]; rows are
+    interleaved per feature [x1, y1, x2, y2, ...].
+
+    Args:
+        current_points: (N, 2) normalized image coordinates.
+        depths: (N,) depth of each point in meters.
+
+    Returns:
+        (2N, 6) interaction matrix.
+
+    Raises:
+        ValueError: If shapes, device or dtype are inconsistent, N is 0, any
+            coordinate is non-finite, any depth is non-finite or <= 0, or the
+            result is non-finite.
     """
-    Construct the complete IBVS interaction matrix.
-
-    Inputs:
-        current_points: (N, 2)
-        depths: (N,), depth in meters
-
-    Output:
-        L: (2N, 6)
-
-    Camera velocity column order:
-        vx, vy, vz, wx, wy, wz
-
-    Feature row order:
-        Ax, Ay, Bx, By, ...
-    """
-
-    # Defensive input validation
 
     if current_points.ndim != 2 or current_points.shape[1] != 2:
         raise ValueError("Current points must have shape (N, 2)")
@@ -103,22 +121,24 @@ def filter_valid_depths(
     min_depth=0.3,
     max_depth=1.0
 ):
-    """
-    Filter invalid feature correspondences.
+    """Keep only correspondences with finite coordinates and depth in [min_depth, max_depth].
 
-    Inputs:
-        desired_points: (N, 2), normalized coordinates
-        current_points: (N, 2), normalized coordinates
-        depths: (N,), current depth in meters
+    Args:
+        desired_points: (N, 2) normalized coordinates.
+        current_points: (N, 2) normalized coordinates.
+        depths: (N,) current depth in meters.
+        min_depth: Smallest accepted depth, meters.
+        max_depth: Largest accepted depth, meters.
 
     Returns:
-        valid_desired: (M, 2)
-        valid_current: (M, 2)
-        valid_depths: (M,)
-        valid_mask: (N,)
+        Tuple (valid_desired (M, 2), valid_current (M, 2), valid_depths (M,),
+        valid_mask (N,) bool), with the original order preserved.
+
+    Raises:
+        ValueError: If shapes, device or dtype are inconsistent or the depth
+            range is invalid.
     """
 
-    # Input validation
     if desired_points.ndim != 2 or desired_points.shape[1] != 2:
         raise ValueError("Desired points must have shape (N, 2)")
 

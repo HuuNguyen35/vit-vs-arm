@@ -1,3 +1,5 @@
+"""Initial in-plane rotation estimate: score four 90-degree digital rotations of the current image."""
+
 import torch
 import torch.nn.functional as F
 
@@ -17,15 +19,17 @@ ROTATION_ANGLES = tuple(k * 90 for k in ROTATIONS)
 
 @torch.no_grad()
 def extract_rotated_descriptors(model, current_image, grid_w=22, beta=1):
-    """
-    Extract DINOv2 descriptors for four digital rotations, using the same
-    features as the main loop (layer-11 tokens + hierarchical binning).
+    """Extract descriptors for the four digital rotations in ROTATIONS.
 
-    Input:
-        current_image: (1, 3, S, S), preprocessed and square
+    Uses the same features as the main loop (block-11 tokens + binning).
+
+    Args:
+        current_image: preprocessed square image, shape (1, 3, S, S).
+        grid_w: patches per side of the square grid.
+        beta: feature binning levels.
 
     Returns:
-        rotation_descriptors: (4, N, D)
+        Descriptors of shape (4, N, D), in ROTATIONS order, e.g. (4, 484, 3456).
     """
     rotation_descriptors = []
 
@@ -49,16 +53,16 @@ def compute_mean_similarity(
     valid_mask,
     min_matches=24
 ):
-    """
-    Calculate mean cosine similarity for each rotation.
+    """Mean cosine similarity of the valid matches for each rotation.
 
-    Input:
-        best_scores: (R, N)
-        valid_mask: (R, N)
+    Args:
+        best_scores: (R, N) best similarity per desired patch and rotation.
+        valid_mask: (R, N) bool, True where the match counts (non-finite scores are dropped too).
+        min_matches: minimum valid matches for a rotation to be scored.
 
     Returns:
-        mean_scores: (R,)
-        valid_counts: (R,)
+        mean_scores: (R,) mean score, -inf for rotations with fewer than `min_matches` valid matches.
+        valid_counts: (R,) number of valid matches.
     """
     valid_mask = valid_mask & torch.isfinite(best_scores)
 
@@ -84,11 +88,16 @@ def compute_mean_similarity(
 
 
 def select_best_rotation(mean_scores):
-    """
-    Select the best digital image rotation.
+    """Pick the rotation with the highest mean similarity.
+
+    Args:
+        mean_scores: (R,) scores from `compute_mean_similarity`.
 
     Returns:
-        best_angle: int, in degrees (camera rotation about +z, see ROTATION_ANGLES)
+        Camera rotation about +z in degrees, one of ROTATION_ANGLES.
+
+    Raises:
+        RuntimeError: If every score is -inf (no rotation had enough matches).
     """
     if not torch.isfinite(mean_scores).any().item():
         raise RuntimeError("No valid rotation candidate")
@@ -110,18 +119,26 @@ def estimate_initial_rotation(
     threshold=None,
     min_matches=24
 ):
-    """
-    Estimate initial in-plane rotation compensation (ViT-VS paper, Eq. 4).
+    """Estimate the initial in-plane camera rotation (ViT-VS paper, Eq. 4).
 
-    Input:
-        current_image: (1, 3, S, S), preprocessed
-        desired_patches: (N, D) or (1, N, D), same features as the main loop
-        threshold: optional minimum cosine similarity (ViT-VS code uses none)
+    Args:
+        model: DINOv2 model from `load_model`.
+        current_image: preprocessed square image, shape (1, 3, S, S).
+        desired_patches: desired-image descriptors, (N, D) or (1, N, D), same
+            features as the main loop.
+        grid_w: patches per side of the square grid.
+        beta: feature binning levels.
+        threshold: optional minimum cosine similarity for a match to count
+            (the ViT-VS reference code uses none).
+        min_matches: minimum mutual matches for a rotation to be scored.
 
     Returns:
-        best_angle: int, camera rotation in degrees about +z
-        mean_scores: (4,)
-        valid_counts: (4,)
+        best_angle: camera rotation about +z in degrees (see ROTATION_ANGLES).
+        mean_scores: (4,) mean similarity per candidate, -inf if too few matches.
+        valid_counts: (4,) mutual matches per candidate.
+
+    Raises:
+        RuntimeError: If no candidate has at least `min_matches` valid matches.
     """
 
     if desired_patches.ndim == 3:

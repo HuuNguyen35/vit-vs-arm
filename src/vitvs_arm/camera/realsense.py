@@ -26,6 +26,7 @@ class CameraIntrinsics:
     coeffs: tuple
 
     def as_dict(self):
+        """Return the intrinsics as a plain dict (coeffs as a list)."""
         data = asdict(self)
         data["coeffs"] = list(self.coeffs)
         return data
@@ -45,6 +46,13 @@ class Frame:
 class RealSenseCamera:
     """
     D435i color + aligned depth stream.
+
+    Args:
+        width: Stream width in px.
+        height: Stream height in px.
+        fps: Frame rate for both streams.
+        warmup_frames: Frames discarded at start so auto-exposure settles.
+        timeout_ms: Per-frame wait limit in milliseconds.
 
     Usage:
         with RealSenseCamera() as cam:
@@ -74,6 +82,11 @@ class RealSenseCamera:
     # Lifecycle
 
     def start(self):
+        """Open the streams and warm up the camera; no-op if already started.
+
+        Returns:
+            self, so it can be used as a context manager.
+        """
         if self._pipeline is not None:
             return self
 
@@ -135,6 +148,7 @@ class RealSenseCamera:
         return self
 
     def stop(self):
+        """Close the streams; safe to call when not started."""
         if self._pipeline is not None:
             self._pipeline.stop()
             self._pipeline = None
@@ -149,7 +163,15 @@ class RealSenseCamera:
     # Acquisition
 
     def read(self):
-        """Return the next Frame. Raises RuntimeError on timeout or a missing stream."""
+        """Block until the next color frame with aligned depth arrives.
+
+        Returns:
+            A Frame whose color and depth_m arrays are copies owned by the caller.
+
+        Raises:
+            RuntimeError: If the camera is not started, a frame times out, or
+                the color or depth frame is missing.
+        """
         if self._pipeline is None:
             raise RuntimeError("Camera not started")
 
@@ -178,12 +200,18 @@ class RealSenseCamera:
     # Calibration
 
     def get_intrinsics(self):
+        """Return the color-stream CameraIntrinsics (also valid for aligned depth).
+
+        Raises:
+            RuntimeError: If the camera is not started.
+        """
         if self._intrinsics is None:
             raise RuntimeError("Camera not started")
         return self._intrinsics
 
     @property
     def depth_scale(self):
+        """Meters per raw z16 depth count (0.001 for the D435i)."""
         if self._depth_scale is None:
             raise RuntimeError("Camera not started")
         return self._depth_scale

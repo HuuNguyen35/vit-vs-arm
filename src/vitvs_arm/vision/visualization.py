@@ -19,9 +19,9 @@ class JitterMeter:
     Frame-to-frame velocity jitter over the last `window` servoing frames
     (valid, not converged). Used to compare EMA alpha / gain settings.
 
-        linear:  mean |dv| of [vx, vy, vz] between consecutive frames (m/s)
-        angular: mean |dv| of [wx, wy, wz] between consecutive frames (rad/s)
-        flips_per_s: sign changes of any component per second
+        linear:  mean norm of the change in [vx, vy, vz] between consecutive frames (m/s)
+        angular: mean norm of the change in [wx, wy, wz] between consecutive frames (rad/s)
+        flips_per_s: sign changes per second, counted per component and summed over all 6
     """
 
     def __init__(self, window=30):
@@ -32,12 +32,14 @@ class JitterMeter:
         self._samples = deque(maxlen=self.window)   # (time_s, v as numpy (6,))
 
     def update(self, r):
+        """Record the velocity of a StepResult `r`; any other frame clears the history."""
         if r.valid and not r.converged:
             self._samples.append((time.perf_counter(), r.v.flatten().numpy().copy()))
         else:
             self.reset()
 
     def stats(self):
+        """Return dict with keys linear, angular, flips_per_s, frames; None with fewer than 2 samples."""
         if len(self._samples) < 2:
             return None
         t = np.array([s[0] for s in self._samples])
@@ -79,7 +81,17 @@ def side_by_side(desired, current):
 
 
 def draw_matches(desired, current, r):
-    """Desired | current with match lines. Green = valid depth, red = no valid depth."""
+    """Desired | current side by side with a line per match.
+
+    Args:
+        desired: BGR desired image, or None for a black placeholder.
+        current: BGR current image.
+        r: StepResult whose desired_px / current_px are (N, 2) (x, y) pixels in
+            the native images; None skips the lines.
+
+    Returns:
+        Canvas of width 2 * W. Lines are green with valid depth, red without.
+    """
     w = current.shape[1]
     canvas = side_by_side(desired, current)
 
@@ -97,9 +109,16 @@ def draw_matches(desired, current, r):
 
 
 def draw_panel(width, r, cfg, jitter=None):
-    """
-    Status, diagnostics and one value + arrow + instruction row per velocity
-    component. `jitter` is JitterMeter.stats() (optional).
+    """Status panel: diagnostics plus a value, arrow and instruction row per velocity component.
+
+    Args:
+        width: panel width in pixels.
+        r: StepResult to display.
+        cfg: PipelineConfig, used for the velocity limits that scale the arrows.
+        jitter: optional result of JitterMeter.stats().
+
+    Returns:
+        BGR image of shape (PANEL_HEIGHT, width, 3).
     """
     panel = np.zeros((PANEL_HEIGHT, width, 3), dtype=np.uint8)
 
@@ -115,7 +134,7 @@ def draw_panel(width, r, cfg, jitter=None):
         text(panel, "AT GOAL", (width - 150, 25), GREEN, 0.8)
 
     text(panel,
-         f"matches {r.n_matches}   depth ok {r.n_valid}   median px error {r.pixel_error:.1f}   "
+         f"matches {r.n_matches}   depth ok {r.n_valid}   median error {r.patch_error:.2f} patches   "
          f"cond {r.condition:.0f}   latency {r.latency_ms:.0f} ms   seq {r.seq}",
          (10, 50))
 

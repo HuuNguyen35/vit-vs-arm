@@ -9,18 +9,23 @@ Flow:
     1. 'd'  capture the desired image (idle only)
     2. move the camera / arm to the start pose
     3. 's'  start: initial rotation estimate -> rotate request -> wait until
-            done (dry run: press 'c') -> IBVS loop
+            done (dry run: press 'c'; Pi link: polled each frame, 30 s timeout)
+            -> IBVS loop
     4. loop sends one velocity message per frame:
          OK         velocity to execute
          STOP       bad frame (no matches/depth, ill-conditioned): zero velocity,
                     loop keeps running and resumes when data is valid again
          CONVERGED  at goal: zero velocity, back to idle
-    keys: space = emergency stop (back to idle), q = quit
+    keys: space = emergency stop (always sends STOP, back to idle),
+          q or closing the window = quit
 
-Every exit path (q, Ctrl+C, error) sends a STOP message first.
+Every exit path (q, window closed, Ctrl+C, error) sends a STOP message first.
 """
 
 import argparse
+import time
+from dataclasses import dataclass, field
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -40,6 +45,7 @@ IDLE, WAIT_ROTATE, SERVO = "IDLE", "WAIT_ROTATE", "SERVO"
 
 
 def parse_args():
+    """Parse and validate command-line options (exits on invalid combinations)."""
     p = argparse.ArgumentParser(description="ViT-VS visual servoing (laptop side)")
     p.add_argument("--dry-run", action="store_true", help="print messages instead of sending to the Pi")
     p.add_argument("--port", help="serial port of the Pi link, e.g. COM5")
@@ -65,6 +71,7 @@ def add_tuning_args(p):
 
 
 def check_tuning_args(p, args):
+    """Reject out-of-range --alpha or --gain via p.error."""
     if not 0 < args.alpha <= 1:
         p.error("--alpha must be in (0, 1]")
     if not args.gain > 0:
@@ -72,13 +79,86 @@ def check_tuning_args(p, args):
 
 
 def rotation_instruction(angle_deg):
+    """Human-readable roll instruction for a dry run, e.g. "roll the camera 90 deg clockwise"."""
     if angle_deg == 180:
         return "roll the camera 180 deg"
     direction = "clockwise" if angle_deg > 0 else "counter-clockwise"
     return f"roll the camera {abs(angle_deg)} deg {direction} (seen from behind)"
 
 
+@dataclass
+class UiState:
+    """Mutable state of the key-driven UI: mode, status text and rotation request."""
+
+    state: str = IDLE
+    lines: list = field(default_factory=lambda: ["press 'd' to capture the desired image"])
+    lines_color: tuple = YELLOW
+    desired_view: Optional[np.ndarray] = None
+    rotate_seq: Optional[int] = None
+    rotate_t0: float = 0.0
+
+    def show(self, lines, color):
+        """Set the message lines and their color for the panel."""
+        self.lines, self.lines_color = lines, color
+
+
+def render(ui, frame, r, cfg, jitter):
+    """Window image: matches + velocity panel while servoing, else both images + messages."""
+    if r is not None:
+        canvas = draw_matches(ui.desired_view, frame.color, r)
+        return np.vstack([canvas, draw_panel(canvas.shape[1], r, cfg, jitter.stats())])
+    canvas = side_by_side(ui.desired_view, frame.color)
+    return np.vstack([canvas, draw_message_panel(canvas.shape[1], ui.lines, ui.lines_color)])
+
+
+def start_servo(ui, pipe, link, jitter, frame, no_rotation):
+    """Handle 's' in IDLE: estimate the initial rotation, request it, or go straight to SERVO."""
+    if not pipe.has_desired:
+        ui.show(["capture a desired image first ('d')"], RED)
+        return
+
+    pipe.start_run()
+    jitter.reset()
+
+    if no_rotation:
+        ui.state = SERVO
+        return
+
+    try:
+        rot = pipe.estimate_rotation(frame.color)
+    except RuntimeError as exc:
+        link.send_stop(f"rotation estimate failed: {exc}")
+        ui.show([f"rotation estimate failed: {exc}"], RED)
+        return
+
+    scores = ", ".join(
+        f"{a}: {s:.3f} ({n})"
+        for a, s, n in zip((0, 90, 180, -90), rot.mean_scores, rot.valid_counts)
+    )
+    print(f"Rotation estimate {rot.angle_deg} deg  margin {rot.margin:.3f}  "
+          f"[angle: mean sim (matches)] {scores}")
+
+    if rot.angle_deg == 0:
+        ui.state = SERVO
+        return
+
+    ui.rotate_seq = link.send_rotate(rot.angle_deg)
+    ui.rotate_t0 = time.monotonic()
+    ui.state = WAIT_ROTATE
+
+    if link.needs_manual_confirm:
+        next_step = "then press 'c' to start servoing"
+    else:
+        next_step = "waiting for the Pi to finish the rotation"
+    ui.show([
+        f"rotation requested: {rot.angle_deg} deg   (margin {rot.margin:.3f})",
+        rotation_instruction(rot.angle_deg),
+        next_step,
+    ], YELLOW)
+
+
 def main():
+    """Run the camera loop: capture, servo, send velocities, handle keys."""
     args = parse_args()
 
     if args.dry_run:
@@ -97,109 +177,71 @@ def main():
             pipe = IBVSPipeline(cfg, cam.get_intrinsics())
             print(f"Device: {pipe.device}   alpha {cfg.alpha}   gain {cfg.gain}")
 
-            state = IDLE
-            desired_view = None
-            lines = ["press 'd' to capture the desired image"]
-            lines_color = YELLOW
+            ui = UiState()
 
             while True:
                 try:
                     frame = cam.read()
                 except RuntimeError as exc:
                     # Camera problem: stop the arm, keep trying to read
-                    if state != IDLE:
+                    if ui.state != IDLE:
                         link.send_stop(f"camera: {exc}")
-                        state = IDLE
-                    lines, lines_color = [f"camera read failed: {exc}", "press 's' to restart"], RED
+                        ui.state = IDLE
+                    ui.show([f"camera read failed: {exc}", "retrying..."], RED)
                     print(f"Camera read failed: {exc}")
                     if (cv2.waitKey(1) & 0xFF) == ord("q"):
                         break
                     continue
 
-                if state == SERVO:
+                r = None
+                if ui.state == SERVO:
                     r = pipe.step(frame)
                     link.send_velocity(r)
                     jitter.update(r)
-
-                    canvas = draw_matches(desired_view, frame.color, r)
-                    view = np.vstack([canvas, draw_panel(canvas.shape[1], r, cfg, jitter.stats())])
-
                     if r.converged:
-                        state = IDLE
-                        lines, lines_color = ["CONVERGED", "press 's' to start again, 'd' for a new desired image"], GREEN
+                        ui.state = IDLE
+                        ui.show(["CONVERGED", "press 's' to start again, 'd' for a new desired image"], GREEN)
                         print("CONVERGED")
-                else:
-                    canvas = side_by_side(desired_view, frame.color)
-                    view = np.vstack([canvas, draw_message_panel(canvas.shape[1], lines, lines_color)])
 
-                cv2.imshow(WINDOW, view)
+                cv2.imshow(WINDOW, render(ui, frame, r, cfg, jitter))
                 key = cv2.waitKey(1) & 0xFF
 
-                if key == ord("q"):
+                window_closed = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1
+                if key == ord("q") or window_closed:
                     break
 
-                if key == ord(" ") and state != IDLE:
-                    link.send_stop("emergency stop (space)")
-                    state = IDLE
-                    lines, lines_color = ["EMERGENCY STOP", "press 's' to restart"], RED
+                # Pi link: check for rotate_done without blocking, so space/q still work
+                if ui.state == WAIT_ROTATE and not link.needs_manual_confirm:
+                    if link.poll_rotate_done(ui.rotate_seq):
+                        pipe.reset()
+                        jitter.reset()
+                        ui.state = SERVO
+                    elif time.monotonic() - ui.rotate_t0 > ROTATE_TIMEOUT_S:
+                        link.send_stop("rotation not confirmed")
+                        ui.state = IDLE
+                        ui.show(["rotation not confirmed by the Pi"], RED)
 
-                elif key == ord("d") and state == IDLE:
+                if key == ord(" "):
+                    # Always STOP, even when idle: the arm may still be moving
+                    link.send_stop("emergency stop (space)")
+                    if ui.state != IDLE:
+                        ui.state = IDLE
+                        ui.show(["EMERGENCY STOP", "press 's' to restart"], RED)
+
+                elif key == ord("d") and ui.state == IDLE:
                     pipe.set_desired(frame.color)
-                    desired_view = frame.color.copy()
-                    lines, lines_color = ["desired image captured",
-                                          "move to the start pose, then press 's'"], YELLOW
+                    ui.desired_view = frame.color.copy()
+                    ui.show(["desired image captured", "move to the start pose, then press 's'"], YELLOW)
                     print("Desired image captured")
 
-                elif key == ord("s") and state == IDLE:
-                    if not pipe.has_desired:
-                        lines, lines_color = ["capture a desired image first ('d')"], RED
-                        continue
+                elif key == ord("s") and ui.state == IDLE:
+                    start_servo(ui, pipe, link, jitter, frame, args.no_rotation)
 
-                    pipe.reset()
-                    jitter.reset()
-
-                    if args.no_rotation:
-                        state = SERVO
-                        continue
-
-                    try:
-                        rot = pipe.estimate_rotation(frame.color)
-                    except RuntimeError as exc:
-                        link.send_stop(f"rotation estimate failed: {exc}")
-                        lines, lines_color = [f"rotation estimate failed: {exc}"], RED
-                        continue
-
-                    scores = ", ".join(
-                        f"{a}: {s:.3f} ({n})"
-                        for a, s, n in zip((0, 90, 180, -90), rot.mean_scores, rot.valid_counts)
-                    )
-                    print(f"Rotation estimate {rot.angle_deg} deg  margin {rot.margin:.3f}  "
-                          f"[angle: mean sim (matches)] {scores}")
-
-                    if rot.angle_deg == 0:
-                        state = SERVO
-                        continue
-
-                    seq = link.send_rotate(rot.angle_deg)
-
-                    if link.needs_manual_confirm:
-                        state = WAIT_ROTATE
-                        lines, lines_color = [
-                            f"rotation requested: {rot.angle_deg} deg",
-                            rotation_instruction(rot.angle_deg),
-                            "then press 'c' to start servoing",
-                        ], YELLOW
-                    elif link.wait_rotate_done(seq, ROTATE_TIMEOUT_S):
-                        state = SERVO
-                    else:
-                        link.send_stop("rotation not confirmed")
-                        lines, lines_color = ["rotation not confirmed by the Pi"], RED
-
-                elif key == ord("c") and state == WAIT_ROTATE:
+                elif key == ord("c") and ui.state == WAIT_ROTATE and link.needs_manual_confirm:
                     # Next loop iteration reads a fresh frame after the rotation
                     pipe.reset()
                     jitter.reset()
-                    state = SERVO
+                    ui.state = SERVO
 
     finally:
         link.close()
