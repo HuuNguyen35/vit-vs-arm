@@ -1,26 +1,33 @@
 import torch
 import torch.nn.functional as F
 
+from vitvs_arm.vision.dinov2 import extract_features, apply_feature_binning
 
+
+# torch.rot90 k values. k = 1 rotates the image 90 degrees counter-clockwise
+# as displayed (rows down, columns right).
 ROTATIONS = (0, 1, 2, -1)
+
+# Physical camera rotation that produces the same image change, in degrees
+# about the camera +z (optical) axis, right-hand rule: positive = clockwise
+# when viewed from behind the camera, which turns the image content
+# counter-clockwise. Same order as ROTATIONS: 0, 90, 180, -90.
+ROTATION_ANGLES = tuple(k * 90 for k in ROTATIONS)
 
 
 @torch.no_grad()
-def extract_rotated_descriptors(model, current_image):
+def extract_rotated_descriptors(model, current_image, grid_w=22, beta=1):
     """
-    Extract DINOv2 descriptors for four digital rotations.
+    Extract DINOv2 descriptors for four digital rotations, using the same
+    features as the main loop (layer-11 tokens + hierarchical binning).
 
     Input:
-        current_image: (1, 3, H, W)
+        current_image: (1, 3, S, S), preprocessed and square
 
     Returns:
         rotation_descriptors: (4, N, D)
-
-    Requires a square preprocessed image.
     """
     rotation_descriptors = []
-
-    model.eval()
 
     for k in ROTATIONS:
         rotated_image = torch.rot90(
@@ -29,11 +36,10 @@ def extract_rotated_descriptors(model, current_image):
             dims=(2, 3)
         )
 
-        features = model.forward_features(rotated_image)
+        patches = extract_features(model, rotated_image)            # (1, N, 384)
+        binned = apply_feature_binning(patches, grid_w=grid_w, beta=beta)
 
-        patches = features["x_norm_patchtokens"].squeeze(0)
-
-        rotation_descriptors.append(patches)
+        rotation_descriptors.append(binned.squeeze(0))              # (N, D)
 
     return torch.stack(rotation_descriptors, dim=0)
 
@@ -82,14 +88,14 @@ def select_best_rotation(mean_scores):
     Select the best digital image rotation.
 
     Returns:
-        best_angle: int, in degrees
+        best_angle: int, in degrees (camera rotation about +z, see ROTATION_ANGLES)
     """
     if not torch.isfinite(mean_scores).any().item():
         raise RuntimeError("No valid rotation candidate")
 
     best_idx = torch.argmax(mean_scores).item()
 
-    best_angle = ROTATIONS[best_idx] * 90
+    best_angle = ROTATION_ANGLES[best_idx]
 
     return best_angle
 
@@ -99,26 +105,34 @@ def estimate_initial_rotation(
     model,
     current_image,
     desired_patches,
-    threshold=0.8,
+    grid_w=22,
+    beta=1,
+    threshold=None,
     min_matches=24
 ):
     """
-    Estimate initial in-plane image rotation compensation.
+    Estimate initial in-plane rotation compensation (ViT-VS paper, Eq. 4).
 
     Input:
-        current_image: (1, 3, H, W)
-        desired_patches: (N, D)
+        current_image: (1, 3, S, S), preprocessed
+        desired_patches: (N, D) or (1, N, D), same features as the main loop
+        threshold: optional minimum cosine similarity (ViT-VS code uses none)
 
     Returns:
-        best_angle: int, digital rotation in degrees
+        best_angle: int, camera rotation in degrees about +z
         mean_scores: (4,)
         valid_counts: (4,)
     """
 
+    if desired_patches.ndim == 3:
+        desired_patches = desired_patches.squeeze(0)
+
     # 1. Extract rotated descriptors
     rotation_descriptors = extract_rotated_descriptors(
         model,
-        current_image
+        current_image,
+        grid_w=grid_w,
+        beta=beta
     )
 
     # 2. Normalize descriptors
@@ -157,11 +171,10 @@ def estimate_initial_rotation(
         index=best_indices
     )
 
-    mutual_mask = desired_idx == matched_back
+    valid_mask = desired_idx == matched_back
 
-    similarity_mask = best_scores >= threshold
-
-    valid_mask = mutual_mask & similarity_mask
+    if threshold is not None:
+        valid_mask = valid_mask & (best_scores >= threshold)
 
     # 6. Calculate mean similarity
     mean_scores, valid_counts = compute_mean_similarity(
