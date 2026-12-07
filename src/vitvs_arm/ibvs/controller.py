@@ -1,216 +1,227 @@
 import torch
+import math
 
-def compute_feature_error(desired_points, current_points):
+def validate_inputs(L_e, error_vector, gain):
 
-    error = (current_points - desired_points).reshape(-1, 1)
+    # Verify input types
+    if not isinstance(L_e, torch.Tensor):
+        return False
 
-    return error
+    if not isinstance(error_vector, torch.Tensor):
+        return False
 
-def interaction_matrix(current_points, depths):
-    """
-    Construct the complete IBVS interaction matrix.
+    # Verify number of dimensions
+    if L_e.ndim != 2 or error_vector.ndim != 2:
+        return False
 
-    Inputs:
-        current_points: (N, 2)
-        depths: (N,), depth in meters
+    # Verify number of columns
+    if L_e.shape[1] != 6:
+        return False
 
-    Output:
-        L: (2N, 6)
+    if error_vector.shape[1] != 1:
+        return False
 
-    Camera velocity column order:
-        vx, vy, vz, wx, wy, wz
+    # Verify matching number of rows
+    if L_e.shape[0] != error_vector.shape[0]:
+        return False
 
-    Feature row order:
-        Ax, Ay, Bx, By, ...
-    """
+    # Require at least three feature correspondences
+    if L_e.shape[0] < 6:
+        return False
 
-    # ------------------------------------------
-    # Defensive input validation
-    # ------------------------------------------
+    # Each feature must contribute two rows
+    if L_e.shape[0] % 2 != 0:
+        return False
 
-    if current_points.ndim != 2 or current_points.shape[1] != 2:
-        raise ValueError("Current points must have shape (N, 2)")
+    # Verify supported floating-point data types
+    if L_e.dtype not in (torch.float32, torch.float64):
+        return False
 
-    if depths.ndim != 1:
-        raise ValueError("Depths must have shape (N,)")
+    if L_e.dtype != error_vector.dtype:
+        return False
 
-    if current_points.shape[0] != depths.shape[0]:
-        raise ValueError("Feature and depth counts must match")
+    # Verify device consistency
+    if L_e.device != error_vector.device:
+        return False
 
-    if current_points.shape[0] == 0:
-        raise ValueError("No valid feature correspondences")
+    # Reject NaN and infinity
+    if not torch.isfinite(L_e).all():
+        return False
 
-    if current_points.device != depths.device:
-        raise ValueError("Inputs must be on the same device")
+    if not torch.isfinite(error_vector).all():
+        return False
 
-    if not (
-        current_points.is_floating_point()
-        and depths.is_floating_point()
-    ):
-        raise ValueError("Inputs must be floating-point tensors")
+    # Verify scalar control gain
+    if isinstance(gain, bool):
+        return False
 
-    if current_points.dtype != depths.dtype:
-        raise ValueError("Inputs must have the same dtype")
+    if not isinstance(gain, (int, float)):
+        return False
 
-    if not torch.isfinite(current_points).all():
-        raise ValueError("Invalid normalized coordinates")
+    if not math.isfinite(gain) or gain <= 0:
+        return False
 
-    if not (torch.isfinite(depths) & (depths > 0)).all():
-        raise ValueError("Invalid feature depths")
+    return True
 
-    # ------------------------------------------
-    # Extract feature coordinates
-    # ------------------------------------------
-
-    x = current_points[:, 0]
-    y = current_points[:, 1]
-    Z = depths
-
-    zeros = torch.zeros_like(x)
-
-    # ------------------------------------------
-    # Horizontal interaction matrix rows
-    # ------------------------------------------
-
-    row_x = torch.stack((
-        -1 / Z,
-        zeros,
-        x / Z,
-        x * y,
-        -(1 + x**2),
-        y
-    ), dim=1)
-
-    # ------------------------------------------
-    # Vertical interaction matrix rows
-    # ------------------------------------------
-
-    row_y = torch.stack((
-        zeros,
-        -1 / Z,
-        y / Z,
-        1 + y**2,
-        -x * y,
-        -x
-    ), dim=1)
-
-    # ------------------------------------------
-    # Interleave horizontal and vertical rows
-    # (N, 6) -> (N, 2, 6) -> (2N, 6)
-    # ------------------------------------------
-
-    combine = torch.stack((row_x, row_y), dim=1)
-
-    L = combine.reshape(-1, 6)
-
-    # Final numerical validation
-
-    if not torch.isfinite(L).all():
-        raise ValueError("Interaction matrix is not finite")
-
-    return L
-
-def filter_valid_depths(
-    desired_points,
-    current_points,
-    depths,
-    min_depth=0.3,
-    max_depth=1.0
+def validate_interaction_matrix(
+    L_e,
+    max_condition=1000.0,
+    rtol=1e-6
 ):
-    """
-    Filter invalid feature correspondences.
 
-    Inputs:
-        desired_points: (N, 2), normalized coordinates
-        current_points: (N, 2), normalized coordinates
-        depths: (N,), current depth in meters
+    # Calculate singular values
+    singular_values = torch.linalg.svdvals(L_e)
 
-    Returns:
-        valid_desired: (M, 2)
-        valid_current: (M, 2)
-        valid_depths: (M,)
-        valid_mask: (N,)
-    """
+    # Reject invalid singular values
+    if not torch.isfinite(singular_values).all():
+        return False
 
-    # ------------------------------------------
-    # Input validation
-    # ------------------------------------------
+    # Largest and smallest singular values
+    sigma_max = singular_values[0].item()
+    sigma_min = singular_values[-1].item()
 
-    if desired_points.ndim != 2 or desired_points.shape[1] != 2:
-        raise ValueError("Desired points must have shape (N, 2)")
+    if sigma_max <= 0:
+        return False
 
-    if current_points.shape != desired_points.shape:
-        raise ValueError("Desired and current point shapes must match")
+    # Calculate numerical rank
+    tolerance = rtol * sigma_max
 
-    if depths.ndim != 1:
-        raise ValueError("Depths must have shape (N,)")
+    rank = (singular_values > tolerance).sum().item()
 
-    if depths.shape[0] != current_points.shape[0]:
-        raise ValueError("Feature and depth counts must match")
+    if rank < 6:
+        return False
 
-    if not 0 < min_depth <= max_depth < float("inf"):
-        raise ValueError("Invalid depth operating range")
+    # Calculate condition number
+    condition_number = sigma_max / sigma_min
 
-    if not (
-        desired_points.device
-        == current_points.device
-        == depths.device
+    if condition_number > max_condition:
+        return False
+
+    return True
+
+def compute_camera_velocity(
+    L_e,
+    error_vector,
+    gain,
+    max_condition=1000.0,
+    rtol=1e-6
+):
+
+    # Validate input data
+    if not validate_inputs(L_e, error_vector, gain):
+        raise ValueError("Invalid controller inputs")
+
+    # Validate numerical configuration
+    if not math.isfinite(rtol) or not 0 < rtol < 1:
+        raise ValueError("Invalid relative tolerance")
+
+    if not math.isfinite(max_condition) or max_condition < 1:
+        raise ValueError("Invalid condition threshold")
+
+    # Validate interaction matrix
+    if not validate_interaction_matrix(
+        L_e,
+        max_condition=max_condition,
+        rtol=rtol
     ):
-        raise ValueError("Inputs must be on the same device")
+        raise ValueError("Unreliable interaction matrix")
 
-    if not all(
-        t.is_floating_point()
-        for t in (desired_points, current_points, depths)
+    # Calculate pseudoinverse
+    p_inv = torch.linalg.pinv(L_e, rtol=rtol)
+
+    # Calculate camera velocity
+    v = -gain * (p_inv @ error_vector)
+
+    # Validate computed velocity
+    if not torch.isfinite(v).all():
+        raise ValueError("Non-finite camera velocity")
+
+    return v
+
+def limit_camera_velocity(
+    v,
+    max_linear,
+    max_angular
+):
+
+    # Validate velocity limits
+    if not math.isfinite(max_linear) or max_linear <= 0:
+        raise ValueError("Invalid linear velocity limit")
+
+    if not math.isfinite(max_angular) or max_angular <= 0:
+        raise ValueError("Invalid angular velocity limit")
+
+    # Validate camera velocity
+    if v.shape != (6, 1):
+        raise ValueError("Invalid velocity shape")
+
+    if not torch.isfinite(v).all():
+        raise ValueError("Non-finite camera velocity")
+
+    # Separate linear and angular velocity
+    linear = v[:3]
+    angular = v[3:]
+
+    # Calculate magnitudes
+    linear_norm = torch.linalg.vector_norm(linear).item()
+    angular_norm = torch.linalg.vector_norm(angular).item()
+
+    # Calculate scaling factors
+    linear_scale = 1.0
+    angular_scale = 1.0
+
+    if linear_norm > max_linear:
+        linear_scale = max_linear / linear_norm
+
+    if angular_norm > max_angular:
+        angular_scale = max_angular / angular_norm
+
+    # Preserve the complete camera twist direction
+    scale = min(linear_scale, angular_scale)
+
+    return v * scale
+
+def safe_camera_velocity(
+    L_e,
+    error_vector,
+    gain,
+    max_linear,
+    max_angular,
+    max_condition=1000.0,
+    rtol=1e-6
+):
+
+    # Prepare fallback zero velocity
+    if (
+        isinstance(L_e, torch.Tensor)
+        and L_e.dtype in (torch.float32, torch.float64)
     ):
-        raise ValueError("Inputs must be floating-point tensors")
+        stop_velocity = L_e.new_zeros((6, 1))
+    else:
+        stop_velocity = torch.zeros(6, 1)
 
-    if not (
-        desired_points.dtype
-        == current_points.dtype
-        == depths.dtype
-    ):
-        raise ValueError("Inputs must have the same dtype")
+    try:
 
-    # ------------------------------------------
-    # Depth validation
-    # ------------------------------------------
+        # Compute validated camera velocity
+        v = compute_camera_velocity(
+            L_e,
+            error_vector,
+            gain,
+            max_condition=max_condition,
+            rtol=rtol
+        )
 
-    finite_mask = torch.isfinite(depths)
+        # Apply velocity limits
+        v = limit_camera_velocity(
+            v,
+            max_linear,
+            max_angular
+        )
 
-    range_mask = (
-        (depths >= min_depth)
-        & (depths <= max_depth)
-    )
+        if not torch.isfinite(v).all():
+            raise ValueError("Non-finite limited velocity")
 
-    # ------------------------------------------
-    # Coordinate validation
-    # ------------------------------------------
+    except (ValueError, RuntimeError, TypeError) as exc:
+        return stop_velocity, False
 
-    desired_mask = torch.isfinite(desired_points).all(dim=1)
-    current_mask = torch.isfinite(current_points).all(dim=1)
-
-    # ------------------------------------------
-    # Combined correspondence mask
-    # ------------------------------------------
-
-    valid_mask = (
-        finite_mask
-        & range_mask
-        & desired_mask
-        & current_mask
-    )
-
-    # ------------------------------------------
-    # Preserve correspondence alignment
-    # ------------------------------------------
-
-    valid_desired = desired_points[valid_mask]
-    valid_current = current_points[valid_mask]
-    valid_depths = depths[valid_mask]
-
-    return (
-        valid_desired,
-        valid_current,
-        valid_depths,
-        valid_mask
-    )
+    return v, True
