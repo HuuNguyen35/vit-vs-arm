@@ -8,7 +8,7 @@ from vitvs_arm.vision.geometry import (
 )
 
 from vitvs_arm.vision.matching import match_features
-from vitvs_arm.vision.depth import get_feature_depths
+from vitvs_arm.camera.depth import get_feature_depths
 import numpy as np
 
 torch.manual_seed(42)

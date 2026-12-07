@@ -225,3 +225,7 @@ def safe_camera_velocity(
         return stop_velocity, False
 
     return v, True
+
+def velocity_stabilization(v_new, v_previous, alpha):
+    v_t = alpha * v_new + (1 - alpha) * v_previous
+    return v_t
