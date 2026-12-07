@@ -223,8 +223,14 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Project-specific
-data/
+data/*
+!data/desired.png
+!data/current.png
+
 *.pt
 *.pth
 .venv/
 experiments/**/raw/
+
+# Claude Code local notes
+CLAUDE.md
