@@ -19,8 +19,9 @@ Keys:
 What to check:
     1. Hold still after 'd': VALID, small numbers, no arrows, then AT GOAL.
     2. Move the camera away, then follow the arrows: the arrows and the
-       pixel error shrink and AT GOAL comes back (within about 1.5 patches,
-       roughly 44 px or 3-4 cm sideways at 0.5 m; see PipelineConfig).
+       median error (in patches) shrink and AT GOAL comes back (within 1.5
+       patches per axis, about 44 px sideways or 33 px vertically at
+       640 x 480; see PipelineConfig).
     3. Cover the lens: STOP with a reason, all velocities zero.
 """
 
@@ -48,46 +49,50 @@ def main():
     cfg = PipelineConfig(alpha=args.alpha, gain=args.gain)
     jitter = JitterMeter()
 
-    with RealSenseCamera() as cam:
-        pipe = IBVSPipeline(cfg, cam.get_intrinsics())
-        print(f"Device: {pipe.device}   alpha {cfg.alpha}   gain {cfg.gain}. "
-              f"Press 'd' to capture the desired image, 'q' to quit.")
-        print(f"AT GOAL when median pixel error <= {cfg.goal_px(cam.get_intrinsics().width):.1f} px "
-              f"for {cfg.goal_frames} frames")
+    try:
+        with RealSenseCamera() as cam:
+            pipe = IBVSPipeline(cfg, cam.get_intrinsics())
+            print(f"Device: {pipe.device}   alpha {cfg.alpha}   gain {cfg.gain}. "
+                  f"Press 'd' to capture the desired image, 'q' to quit.")
+            print(f"AT GOAL when median error <= {cfg.goal_patches} patches "
+                  f"for {cfg.goal_frames} frames")
 
-        desired_view = None
+            desired_view = None
 
-        while True:
-            try:
-                frame = cam.read()
-            except RuntimeError as exc:
-                print(f"Camera read failed: {exc}")
-                continue
+            while True:
+                try:
+                    frame = cam.read()
+                except RuntimeError as exc:
+                    print(f"Camera read failed: {exc}")
+                    # Still read keys so 'q' works while the camera is failing
+                    if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                        break
+                    continue
 
-            if pipe.has_desired:
-                r = pipe.step(frame)
-                jitter.update(r)
-                canvas = draw_matches(desired_view, frame.color, r)
-                view = np.vstack([canvas, draw_panel(canvas.shape[1], r, cfg, jitter.stats())])
-            else:
-                view = side_by_side(None, frame.color)
-                text(view, "press 'd' to capture the desired image", (20, 40), YELLOW, 0.6)
+                if pipe.has_desired:
+                    r = pipe.step(frame)
+                    jitter.update(r)
+                    canvas = draw_matches(desired_view, frame.color, r)
+                    view = np.vstack([canvas, draw_panel(canvas.shape[1], r, cfg, jitter.stats())])
+                else:
+                    view = side_by_side(None, frame.color)
+                    text(view, "press 'd' to capture the desired image", (20, 40), YELLOW, 0.6)
 
-            cv2.imshow(WINDOW, view)
+                cv2.imshow(WINDOW, view)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
-                break
-            if key == ord("d"):
-                pipe.set_desired(frame.color)
-                desired_view = frame.color.copy()
-                print("Desired image captured")
-            if key == ord("r"):
-                pipe.reset()
-                jitter.reset()
-                print("EMA, goal and jitter state reset")
-
-    cv2.destroyAllWindows()
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                if key == ord("d"):
+                    pipe.set_desired(frame.color)
+                    desired_view = frame.color.copy()
+                    print("Desired image captured")
+                if key == ord("r"):
+                    pipe.reset()
+                    jitter.reset()
+                    print("EMA, goal and jitter state reset")
+    finally:
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
