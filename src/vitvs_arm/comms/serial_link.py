@@ -33,7 +33,15 @@ ZERO_V = [0.0] * 6
 
 
 def velocity_message(seq, result):
-    """Build the 'vel' message for a pipeline StepResult."""
+    """Build the 'vel' message for a pipeline StepResult.
+
+    Args:
+        seq: Message sequence number.
+        result: StepResult; converged gives CONVERGED, valid gives OK, else STOP.
+
+    Returns:
+        Message dict; v is zero for STOP and CONVERGED.
+    """
     if result.converged:
         status, v = STATUS_CONVERGED, ZERO_V
     elif result.valid:
@@ -52,11 +60,13 @@ def velocity_message(seq, result):
 
 
 def stop_message(seq, reason):
+    """Build a STOP 'vel' message with zero velocity and the given reason."""
     return {"type": "vel", "seq": seq, "t": time.time(), "status": STATUS_STOP,
             "v": ZERO_V, "reason": reason}
 
 
 def rotate_message(seq, angle_deg):
+    """Build a 'rotate' request; angle_deg is about the optical axis (+z), in degrees."""
     return {"type": "rotate", "seq": seq, "t": time.time(), "angle_deg": int(angle_deg)}
 
 
@@ -83,30 +93,40 @@ class DryRunLink:
         return line
 
     def send_velocity(self, result):
+        """Print (or hide, if quiet) the velocity message; returns the JSON line."""
         msg = velocity_message(self._next_seq(), result)
         # Always show STOP / CONVERGED; OK lines only if print_velocity
         return self._emit(msg, show=self.print_velocity or msg["status"] != STATUS_OK)
 
     def send_stop(self, reason):
+        """Print a STOP message; returns the JSON line."""
         return self._emit(stop_message(self._next_seq(), reason))
 
     def send_rotate(self, angle_deg):
+        """Print a rotate request; returns its seq for poll_rotate_done."""
         seq = self._next_seq()
         self._emit(rotate_message(seq, angle_deg))
         return seq
 
-    def wait_rotate_done(self, seq, timeout_s):
+    def poll_rotate_done(self, seq):
+        """Not usable in a dry run; the user confirms the rotation by hand."""
         raise RuntimeError("Dry run: confirm the rotation by hand (needs_manual_confirm)")
 
     def close(self):
+        """Send a final STOP."""
         self.send_stop("shutdown")
 
 
 class SerialLink:
     """
     Placeholder for the USB serial link to Alex's Raspberry Pi 5.
-    To be filled in once the transport and format are agreed with Alex
-    (will need pyserial).
+
+    Same interface as DryRunLink. Every method raises NotImplementedError until
+    the transport and format are agreed with Alex (will need pyserial).
+
+    Args:
+        port: Serial port name, e.g. "COM5".
+        baud: Baud rate.
     """
 
     needs_manual_confirm = False
@@ -126,7 +146,11 @@ class SerialLink:
     def send_rotate(self, angle_deg):
         raise NotImplementedError
 
-    def wait_rotate_done(self, seq, timeout_s):
+    def poll_rotate_done(self, seq):
+        """Return True once 'rotate_done' for seq has arrived.
+
+        Non-blocking: run.py calls it every frame, so it must return immediately.
+        """
         raise NotImplementedError
 
     def close(self):

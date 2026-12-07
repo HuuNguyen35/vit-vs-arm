@@ -1,13 +1,22 @@
+"""DINOv2 ViT-S/14 loading, patch feature extraction and hierarchical binning."""
+
 import torch
-from torchvision.transforms import v2
-import cv2
-import matplotlib.pyplot as plt
 import torch.nn.functional as F
 
 def load_model(device, model_name = "facebookresearch/dinov2" , model_config = "dinov2_vits14"):
+    """Load a pretrained DINOv2 model from torch.hub in eval mode on `device`."""
     return torch.hub.load(model_name, model_config).to(device).eval()
-    
+
 def extract_features(model, img_tensor):
+    """Extract block-11 patch tokens (no final norm, no class token).
+
+    Args:
+        model: DINOv2 ViT-S/14 from `load_model`.
+        img_tensor: preprocessed image, shape (1, 3, 308, 308).
+
+    Returns:
+        Patch features of shape (1, 484, 384), row-major over the 22x22 grid.
+    """
     with torch.no_grad():
         feats = model.get_intermediate_layers(  #dinoV2 needs (1,3,308,308)
             img_tensor,
@@ -19,7 +28,20 @@ def extract_features(model, img_tensor):
     return feats[0]                  # shape (1, 484, 384)
 
 def apply_feature_binning(patches, grid_w = 22, beta = 1):
-    #patches is (1,484,384)
+    """Concatenate each patch feature with its pooled 3x3 neighbourhood features.
+
+    Args:
+        patches: patch features, shape (1, 484, 384).
+        grid_w: patches per side of the square grid.
+        beta: number of binning levels; level k pools with a 3**k window and
+            samples 3x3 neighbours at dilation 3**k (center excluded for k > 0).
+
+    Returns:
+        beta = 0: `patches` unchanged, (1, 484, 384).
+        beta = 1: (1, 484, 3456), the 9 neighbours (incl. center) x 384.
+        beta = 2: (1, 484, 6528), 17 x 384.
+        beta = 3: (1, 484, 9600), 25 x 384.
+    """
     if beta == 0:
         return patches
     

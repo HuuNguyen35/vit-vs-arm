@@ -1,11 +1,19 @@
+"""Mutual nearest-neighbour matching of DINOv2 patch descriptors (ViT-VS)."""
+
 import torch
-import cv2
 import torch.nn.functional as F
 
 
 def compute_similarity(desired_features, current_features):
-    # Input: (1, # of patch, # of descriptor)
+    """Cosine similarity between every desired and current patch descriptor.
 
+    Args:
+        desired_features: (1, N_d, D) descriptors, e.g. (1, 484, 3456).
+        current_features: (1, N_c, D) descriptors.
+
+    Returns:
+        Similarity matrix of shape (N_d, N_c); rows are desired patches.
+    """
     # Remove batch dimension
     desired_features = desired_features.squeeze(0)
     current_features = current_features.squeeze(0)
@@ -21,6 +29,17 @@ def compute_similarity(desired_features, current_features):
 
 
 def compute_bidirectional_matches(similarity_matrix):
+    """Find each desired patch's best current patch and map it back again.
+
+    Args:
+        similarity_matrix: (N_d, N_c) cosine similarities.
+
+    Returns:
+        best_indices: (N_d,) best current patch index per desired patch.
+        matched_back: (N_d,) desired-side index reached by following the
+            forward match and then the reverse (current -> desired) match.
+        best_scores: (N_d,) similarity of each forward match.
+    """
     # Forward matching: desired -> current
     best_scores, best_indices = similarity_matrix.max(dim = 1)
 
@@ -34,7 +53,16 @@ def compute_bidirectional_matches(similarity_matrix):
 
 
 def compute_cyclical_distance(matched_back, grid_w=22):
+    """Round-trip error of each desired patch, as in ViT-VS Eq. 3.
 
+    Args:
+        matched_back: (N,) round-trip patch indices from `compute_bidirectional_matches`.
+        grid_w: patches per side of the square grid.
+
+    Returns:
+        (N,) non-positive values: minus the grid distance, in patches, between
+        each patch and its round-trip result. 0 means an exact round trip.
+    """
     # Original desired patch indices
     desired_idx = torch.arange(
         matched_back.shape[0],
@@ -62,8 +90,24 @@ def compute_cyclical_distance(matched_back, grid_w=22):
 
     return D
 
-def match_features(desired_features, current_features, grid_w=22):
+def match_features(desired_features, current_features, grid_w=22, generator=None):
+    """Select up to 24 random mutual nearest-neighbour patch matches.
 
+    The selection among mutual matches is random; pass a seeded `generator`
+    to make it repeatable. Fewer than 24 pairs are returned when there are
+    fewer mutual matches (possibly none).
+
+    Args:
+        desired_features: (1, 484, D) desired descriptors.
+        current_features: (1, 484, D) current descriptors.
+        grid_w: patches per side of the square grid.
+        generator: optional torch.Generator for the random sampling.
+
+    Returns:
+        selected_desired_idx: (M,) desired patch indices, M <= 24.
+        selected_current_idx: (M,) matching current patch indices.
+        selected_scores: (M,) cosine similarity of each pair.
+    """
     # Compute pairwise cosine similarity
     similarity_matrix = compute_similarity(desired_features,current_features)
 
@@ -71,7 +115,7 @@ def match_features(desired_features, current_features, grid_w=22):
     best_indices, matched_back, best_scores = compute_bidirectional_matches(similarity_matrix)
 
     # Compute cyclical distance for every desired patch
-    D = compute_cyclical_distance(matched_back, grid_w) #shape is 484,2 -> 484,
+    D = compute_cyclical_distance(matched_back, grid_w)
 
     # Extract desired indices with perfect round-trip consistency
     mutual = torch.nonzero(D == 0).squeeze(1) # 1D tensor that contains the index of where distance is 0
@@ -82,7 +126,8 @@ def match_features(desired_features, current_features, grid_w=22):
     # Randomly sample up to 24 correspondence positions
     random_corr = torch.randperm(
         num_mutual,
-        device=mutual.device
+        device=mutual.device,
+        generator=generator
     )[:24]
 
     # Retrieve selected desired patch indices
@@ -98,8 +143,6 @@ def match_features(desired_features, current_features, grid_w=22):
 
 
 
-def estimate_initial_compensation():
-    pass
-
 def match_orb_features():
-    pass
+    """Placeholder for the ORB baseline; not implemented."""
+    raise NotImplementedError("ORB baseline not implemented yet")

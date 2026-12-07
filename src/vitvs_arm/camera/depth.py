@@ -1,7 +1,27 @@
+"""Depth lookup at feature pixel locations."""
+
 import torch
 import math
 
 def get_feature_depths(points, depth_frame):
+    """Look up the metric depth at each feature pixel.
+
+    Args:
+        points: (N, 2) float tensor of (u, v) pixel coordinates in the
+            original image; rounded to the nearest pixel.
+        depth_frame: RealSense depth frame aligned to the color image.
+
+    Returns:
+        (N,) float32 tensor on the same device as points, depth in meters.
+        0.0 marks an invalid reading or a point outside the image.
+
+    Raises:
+        ValueError: If points is not (N, 2) or contains NaN or inf.
+    """
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError(f"points must be (N, 2), got {tuple(points.shape)}")
+    if not torch.isfinite(points).all():
+        raise ValueError("points contain NaN or inf")
 
     # Get depth image dimensions
     width = depth_frame.get_width()
