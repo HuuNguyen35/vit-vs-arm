@@ -1,740 +1,328 @@
 
 # ViT-VS Mathematical Reference
 
-## 1. Mathematical Conventions
+Mathematical reference for what the code in `src/vitvs_arm/` does: DINOv2
+ViT-S/14 patch features, mutual nearest-neighbour matching, and classical
+image-based visual servoing (IBVS) producing a 6-DoF camera velocity.
+Paper: ViT-VS (arXiv 2503.04545). Reference code: AlessandroScherl/ViT-VS
+@ 9ff58d8.
+
+## 1. Conventions
 
 ### Image Coordinates
 
-- u: Horizontal pixel coordinate.
-- v: Vertical pixel coordinate.
-- u increases toward the right.
-- v increases downward.
-- Image indexing begins at zero.
+- u: horizontal pixel coordinate, increasing to the right.
+- v: vertical pixel coordinate, increasing downward.
+- Indexing starts at zero; integer coordinates are pixel centers.
 
-### Camera Optical Coordinate Frame
+### Camera Optical Frame
 
-- X: Right.
-- Y: Down.
-- Z: Forward.
-
-Physical camera coordinates are expressed in meters.
+- X right, Y down, Z forward (along the optical axis), origin at the optical center.
+- Lengths in meters, angles in radians.
 
 ### Symbols
 
-| Symbol | Description |
-|---|---|
-| H | Original image height |
-| W | Original image width |
-| H' | Resized image height |
-| W' | Resized image width |
-| p | Patch size |
-| G_h | Patch-grid height |
-| G_w | Patch-grid width |
-| P | Number of desired patches |
-| Q | Number of current patches |
-| D | Feature descriptor dimension |
-| N | Number of valid feature correspondences |
-| K | Camera intrinsic matrix |
-| Z | Axial camera depth |
-| e | Spatial feature error |
-| L | Interaction matrix |
-| v_c | Camera velocity |
-| lambda | IBVS controller gain |
-| alpha | Velocity smoothing factor |
+| Symbol | Description | Value in this project |
+|---|---|---|
+| W, H | Native image width, height | 640, 480 |
+| W', H' | Model input width, height | 308, 308 |
+| p | Patch size | 14 |
+| G | Patch-grid side, W'/p | 22 |
+| P | Number of patches, G^2 | 484 |
+| D | Descriptor dimension after binning | 3456 (raw token: 384) |
+| M | Number of selected matches | M <= 24 |
+| N | Matches with valid depth (M' in the shape tables) | 3 <= N <= M |
+| K | Camera intrinsic matrix | see Section 8 |
+| Z | Axial depth (along the optical axis) | 0.3 to 1.0 m accepted |
+| e | Feature error | (2N, 1) |
+| L | Interaction matrix | (2N, 6) |
+| v_c | Camera velocity [v_x, v_y, v_z, w_x, w_y, w_z] | (6, 1) |
+| lambda | IBVS gain | 0.03 |
+| alpha | EMA weight of the newest velocity | 0.8 |
 
 ---
 
 ## 2. Image Preprocessing
 
-Lab 1.
+Code: `vision/preprocessing.py`, `preprocess_image`.
 
-### Pixel Intensity Scaling
-
-An unsigned 8-bit image has pixel values in:
-
-$$
-I \in [0,255]
-$$
-
-Convert to floating point and scale:
+1. BGR to RGB.
+2. Resize (bicubic, antialiased) from W x H = 640 x 480 to 308 x 308. The
+   aspect ratio is not kept: the image is squashed, with per-axis scale
+   factors 308/640 horizontally and 308/480 vertically.
+3. Scale 8-bit values to [0, 1]:
 
 $$
 I_f = \frac{I}{255}
 $$
 
-Result:
+4. ImageNet channel normalization, per RGB channel c:
 
 $$
-I_f \in [0,1]
+I_{\mathrm{norm},c}=\frac{I_{f,c}-\mu_c}{\sigma_c},
+\qquad
+\mu=[0.485,\ 0.456,\ 0.406],
+\qquad
+\sigma=[0.229,\ 0.224,\ 0.225]
 $$
 
-### ImageNet Channel Normalization
+This is unrelated to descriptor L2 normalization (Section 5) and to
+normalized camera coordinates (Section 9).
 
-For each RGB channel:
-
-$$
-I_{\mathrm{norm},c}
-=
-\frac{I_{f,c}-\mu_c}{\sigma_c}
-$$
-
-ImageNet mean:
-
-$$
-\mu =
-\begin{bmatrix}
-0.485 & 0.456 & 0.406
-\end{bmatrix}
-$$
-
-ImageNet standard deviation:
-
-$$
-\sigma =
-\begin{bmatrix}
-0.229 & 0.224 & 0.225
-\end{bmatrix}
-$$
-
-This operation normalizes image intensity distributions.
-
-It is different from:
-
-- Descriptor L2 normalization.
-- Camera coordinate normalization.
-
-### Tensor Shape Transformation
-
-    OpenCV image:       (H, W, 3)
-    Tensor image:       (3, H, W)
-    Resized tensor:     (3, 308, 308)
-    Batched input:      (1, 3, 308, 308)
+    OpenCV image:    (480, 640, 3) uint8 BGR
+    Model input:     (1, 3, 308, 308) float32
 
 ---
 
-## 3. DINOv2 Patch Geometry
+## 3. DINOv2 Patch Features and Patch Geometry
 
-Lab 2.
+Code: `vision/dinov2.py` (`extract_features`), `vision/geometry.py`
+(`patch2grid`, `grid2pixel`).
 
-### Patch Grid Dimensions
+### Patch Tokens
 
-For a model image with height H' and width W',
-and patch size p:
-
-$$
-G_h = \frac{H'}{p}
-$$
+`extract_features` takes the patch tokens of transformer block 11 (the last
+block of ViT-S/14) with `norm=False` (no final LayerNorm) and no class token:
 
 $$
-G_w = \frac{W'}{p}
+F\in\mathbb{R}^{1\times P\times 384},
+\qquad
+G=\frac{308}{14}=22,
+\qquad
+P=G^2=484
 $$
 
-The number of patches is:
-
-$$
-P = G_hG_w
-$$
-
-For the initial configuration:
-
-$$
-H'=W'=308
-$$
-
-$$
-p=14
-$$
-
-Therefore:
-
-$$
-G_h=G_w=\frac{308}{14}=22
-$$
-
-$$
-P=22\times22=484
-$$
-
-DINOv2 ViT-S/14 produces raw patch embeddings with:
-
-$$
-D=384
-$$
-
-Raw descriptor tensor:
-
-$$
-F\in\mathbb{R}^{484\times384}
-$$
+Tokens are row-major over the 22 x 22 grid.
 
 ### Flattened Patch Index
 
-Given a zero-based flattened patch index i:
+For index i (`patch2grid`):
 
 $$
-r=\left\lfloor\frac{i}{G_w}\right\rfloor
+r=\left\lfloor\frac{i}{G}\right\rfloor,
+\qquad
+c=i\bmod G,
+\qquad
+i=rG+c
 $$
 
-$$
-c=i\bmod G_w
-$$
+### Patch Center in the 308 x 308 Image
 
-Where:
-
-- r is the patch row.
-- c is the patch column.
-
-Reverse conversion:
+Patch (r, c) covers pixels 14c ... 14c+13 horizontally. With pixel centers at
+integer coordinates its center is (p-1)/2 = 6.5 px from its first pixel
+(`grid2pixel`):
 
 $$
-i=rG_w+c
+u'=pc+\frac{p-1}{2}=14c+6.5,
+\qquad
+v'=pr+\frac{p-1}{2}=14r+6.5
 $$
 
-### Patch Center Coordinates
+First patch (0, 0) -> (6.5, 6.5); last patch (21, 21) -> (300.5, 300.5).
 
-For zero-based pixel-center coordinates:
-
-$$
-u'=cp+\frac{p-1}{2}
-$$
-
-$$
-v'=rp+\frac{p-1}{2}
-$$
-
-For patch size 14:
-
-$$
-\frac{14-1}{2}=6.5
-$$
-
-Example:
-
-First patch:
-
-$$
-(r,c)=(0,0)
-$$
-
-$$
-(u',v')=(6.5,6.5)
-$$
-
-Last patch in a 22 x 22 grid:
-
-$$
-(r,c)=(21,21)
-$$
-
-$$
-(u',v')=(300.5,300.5)
-$$
-
-Patch centers are representative feature locations.
-
-The true corresponding physical surface point may lie
-elsewhere within the patch.
-
-### Related Functions
-
-- patch2grid()
-- grid2pixel()
+The patch center is the feature location used for IBVS. The surface point
+that actually matched may lie anywhere inside the patch, so a single feature
+location is uncertain by up to half a patch (Section 10 gives the size in
+native pixels).
 
 ---
 
-## 4. Principal Component Analysis
+## 4. Feature Binning
 
-Lab 3.
+Code: `vision/dinov2.py`, `apply_feature_binning` with beta = 1.
 
-PCA is used for feature visualization and diagnostics.
-
-It is not required for the core IBVS pipeline.
-
-Let the descriptor matrix be:
-
-$$
-F\in\mathbb{R}^{P\times D}
-$$
-
-### Feature Mean
+Each patch descriptor is extended with its spatial context. With beta = 1
+only level k = 0 is used: the pooling window is 3^0 = 1 (identity), and the
+descriptor of patch (r, c) is the concatenation of the 384-d tokens of its
+3 x 3 neighbourhood, center included:
 
 $$
-\mu_F=\frac{1}{P}\sum_{i=1}^{P}F_i
+f_{r,c}=
+\left[\,F_{r-1,c-1},\ F_{r-1,c},\ F_{r-1,c+1},\ F_{r,c-1},\ F_{r,c},\ \ldots,\ F_{r+1,c+1}\,\right]
+\in\mathbb{R}^{9\cdot384}=\mathbb{R}^{3456}
 $$
 
-### Centered Feature Matrix
+At the grid border, missing neighbours are filled by replicate padding (the
+nearest border token is repeated).
 
-$$
-F_c=F-\mu_F
-$$
+    Raw tokens:       (1, 484, 384)
+    Binned:           (1, 484, 3456)
 
-### Singular Value Decomposition
+Higher beta adds pooled rings at dilation 3^k (beta = 2: 17 x 384,
+beta = 3: 25 x 384), but the project uses beta = 1, as in the paper.
 
-$$
-F_c=U\Sigma V^T
-$$
-
-Where:
-
-- U contains left singular vectors.
-- Sigma contains singular values.
-- V contains right singular vectors.
-
-### PCA Projection
-
-Using the first k principal components:
-
-$$
-Y=F_cV_k
-$$
-
-For RGB visualization:
-
-$$
-k=3
-$$
-
-Therefore:
-
-$$
-Y\in\mathbb{R}^{484\times3}
-$$
-
-### Explained Variance
-
-For singular value sigma_i:
-
-$$
-\lambda_i=\frac{\sigma_i^2}{P-1}
-$$
-
-Explained variance ratio:
-
-$$
-R_i=
-\frac{\lambda_i}
-{\sum_j\lambda_j}
-$$
-
-The denominator should represent total feature variance,
-not just the retained three principal components.
-
-### Min-Max Normalization
-
-For visualization:
-
-$$
-Y_{\mathrm{norm}}=
-\frac{Y-Y_{\min}}
-{Y_{\max}-Y_{\min}}
-$$
-
-A small positive denominator floor should be used to
-avoid division by zero.
-
-### Visualization Shape
-
-    PCA features:       (484, 3)
-    Spatial PCA grid:   (22, 22, 3)
-    Display image:      RGB feature map
-
-Different PCA bases may produce different colors for
-similar features.
-
-Use a shared PCA basis when directly comparing feature
-maps across images.
-
-### Related Functions
-
-- torch.pca_lowrank()
-- Tensor.mean()
-- Tensor.min()
-- Tensor.max()
-- Tensor.clamp_min()
-- Tensor.reshape()
+Binned descriptors are used everywhere: main-loop matching and the rotation
+search (Section 21). The desired image's descriptors are computed once in
+`IBVSPipeline.set_desired` and cached.
 
 ---
 
 ## 5. Cosine Similarity
 
-Lab 4.
+Code: `vision/matching.py`, `compute_similarity`.
 
 ViT-VS paper: Section III-A, Equation 1.
 
-Let the desired feature descriptors be:
+Desired and current binned descriptors:
 
 $$
-F_d\in\mathbb{R}^{P\times D}
-$$
-
-Let the current feature descriptors be:
-
-$$
-F_c\in\mathbb{R}^{Q\times D}
-$$
-
-### L2 Norm
-
-For a descriptor f:
-
-$$
-\|f\|_2=
-\sqrt{\sum_{k=1}^{D}f_k^2}
+F_d\in\mathbb{R}^{P\times D},
+\qquad
+F_c\in\mathbb{R}^{P\times D},
+\qquad
+D=3456
 $$
 
 ### Descriptor Normalization
 
-$$
-\hat{f}=\frac{f}{\|f\|_2}
-$$
-
-After normalization:
+Each row is L2-normalized (`torch.nn.functional.normalize`, which divides by
+max(||f||, 1e-12), so a zero descriptor does not cause a division by zero):
 
 $$
-\|\hat{f}\|_2=1
+\hat f=\frac{f}{\|f\|_2},
+\qquad
+\|f\|_2=\sqrt{\sum_{k=1}^{D}f_k^2}
 $$
-
-Zero or nearly zero descriptors require validity handling.
 
 ### Cosine Similarity
 
-For two feature descriptors:
-
 $$
-\operatorname{CoSim}(a,b)
-=
-\frac{a^Tb}{\|a\|_2\|b\|_2}
+\operatorname{CoSim}(a,b)=\frac{a^Tb}{\|a\|_2\|b\|_2}=\hat a^T\hat b,
+\qquad
+-1\le\operatorname{CoSim}(a,b)\le1
 $$
-
-Using normalized descriptors:
-
-$$
-\operatorname{CoSim}(a,b)=\hat{a}^T\hat{b}
-$$
-
-Range:
-
-$$
--1\leq\operatorname{CoSim}(a,b)\leq1
-$$
-
-Interpretation:
-
-- 1: Identical direction.
-- 0: Orthogonal directions.
-- -1: Opposite directions.
 
 ### Pairwise Similarity Matrix
 
 $$
-S=\hat{F}_d\hat{F}_c^T
+S=\hat F_d\hat F_c^T,
+\qquad
+(484,3456)(3456,484)=(484,484)
 $$
 
-Tensor dimensions:
-
-$$
-(P,D)(D,Q)=(P,Q)
-$$
-
-For the initial configuration:
-
-$$
-(484,384)(384,484)=(484,484)
-$$
-
-Element S_ij represents the similarity between desired
-patch i and current patch j.
-
-### Related Functions
-
-- torch.nn.functional.normalize()
-- Matrix multiplication using @
-- Tensor.T
+S_ij is the similarity between desired patch i and current patch j.
 
 ---
 
-## 6. Forward and Reverse Correspondence Matching
+## 6. Mutual Nearest-Neighbour Matching
 
-Lab 5.
+Code: `vision/matching.py`, `compute_bidirectional_matches`, `match_features`.
 
 ViT-VS paper: Section III-A, Equations 1 and 2.
 
-### Forward Correspondence
+### Forward and Reverse Matches
 
-For desired patch i, find the current patch with the
-largest cosine similarity:
-
-$$
-j(i)=\arg\max_j S_{ij}
-$$
-
-Forward similarity score:
+For desired patch i, its best current patch and score:
 
 $$
+j(i)=\arg\max_j S_{ij},
+\qquad
 a_i=\max_j S_{ij}
 $$
 
-PyTorch operation:
-
-    best_scores, best_indices = S.max(dim=1)
-
-Output shapes:
-
-    best_scores:   (P,)
-    best_indices:  (P,)
-
-### Reverse Correspondence
-
-For current patch j, find the desired patch with the
-largest cosine similarity:
+For current patch j, its best desired patch:
 
 $$
 k(j)=\arg\max_i S_{ij}
 $$
 
-PyTorch operation:
+    best_scores, best_indices = S.max(dim=1)   # (484,), (484,)
+    _, reverse_indices        = S.max(dim=0)   # (484,)
+    matched_back = reverse_indices[best_indices]
 
-    reverse_scores, reverse_indices = S.max(dim=0)
-
-Output shapes:
-
-    reverse_scores:   (Q,)
-    reverse_indices:  (Q,)
-
-### Exact Mutual Consistency
-
-A forward correspondence is mutually consistent if:
-
-$$
-k(j(i))=i
-$$
-
-The round-trip correspondence must return to the
-original desired patch.
-
-### Similarity Threshold
-
-For a threshold tau:
-
-$$
-a_i\geq\tau
-$$
-
-The value 0.8 may be used for an illustrative exercise.
-
-It is not a validated production threshold and should not
-be confused with the paper's cyclical-distance threshold.
-
-### Validity Condition
-
-A simplified valid correspondence satisfies:
-
-$$
-\operatorname{valid}(i)=
-(a_i\geq\tau)
-\land
-(k(j(i))=i)
-$$
-
-Boolean masks must preserve the association between
-desired indices, current indices, and scores.
-
-### Related Functions
-
-- Tensor.max()
-- torch.arange()
-- Integer tensor indexing.
-- Boolean tensor indexing.
-- Element-wise logical AND.
-
----
-
-## 7. Cyclical Distance
-
-Lab 5, supplementary.
-
-ViT-VS paper: Section III-A, Equation 3.
-
-Exact mutual matching requires the round-trip patch to
-return to the original index.
-
-The paper additionally uses a spatial cyclical-distance
-metric.
-
-Let the desired patch-grid coordinate function be:
-
-$$
-g(i)=(r_i,c_i)
-$$
-
-Let the round-trip desired patch be:
+The round-trip index of desired patch i is
 
 $$
 i'=k(j(i))
 $$
 
-The Euclidean cyclical distance is:
+### Validity Condition
+
+There is no similarity threshold. A correspondence (i, j(i)) is kept if and
+only if it is an exact mutual nearest neighbour:
 
 $$
-d_i=\|g(i)-g(i')\|_2
+\operatorname{valid}(i)\iff k(j(i))=i
 $$
 
-Expanded:
+In the code this is tested as D_i = 0 with the cyclical distance of Section 7,
+which is the same condition.
+
+### Random Selection of M <= 24 Pairs
+
+Let the set of mutual matches be
 
 $$
-d_i=
-\sqrt{(r_i-r_{i'})^2+(c_i-c_{i'})^2}
+\mathcal{M}=\{\,i : k(j(i))=i\,\}
 $$
 
-The paper defines a negative distance score:
+`match_features` draws a random permutation of the indices of the mutual set
+(`torch.randperm`) and keeps the first 24:
 
 $$
-D_i=-d_i
+M=\min(24,\ |\mathcal{M}|)
 $$
 
-Interpretation:
+If there are fewer than 24 mutual matches, all of them are kept (possibly
+none). The output is M desired indices, the M current indices j(i), and their
+scores a_i, row k of each belonging to the same pair. A new random subset is
+drawn every frame, which is one source of frame-to-frame velocity fluctuation
+(Section 20). `PipelineConfig.seed` seeds a `torch.Generator` to make the
+selection repeatable; the default `None` gives a different selection on every
+run.
 
-- D_i = 0: Perfect round-trip consistency.
-- More negative D_i: Greater spatial inconsistency.
+---
 
-Do not calculate cyclical distance using only differences
-between flattened patch indices.
+## 7. Cyclical Distance
 
-The paper implementation additionally uses score
-normalization and selection procedures that must be
-verified against the upstream code.
+Code: `vision/matching.py`, `compute_cyclical_distance`.
 
-The initial exact mutual matching implementation is a
-simplification of the paper.
+ViT-VS paper: Section III-A, Equation 3.
+
+With the grid position g(i) = (r_i, c_i) of patch i and the round-trip index
+i' = k(j(i)):
+
+$$
+D_i=-\|g(i)-g(i')\|_2=-\sqrt{(r_i-r_{i'})^2+(c_i-c_{i'})^2}
+$$
+
+- D_i = 0: the round trip returns to the same patch.
+- More negative D_i: the round trip lands farther away on the grid.
+
+The distance is measured on (row, column) grid positions, not on flattened
+indices, whose differences have no spatial meaning.
+
+The code computes D for all 484 desired patches but only uses the test
+D_i = 0. Because g is one-to-one, D_i = 0 is exactly k(j(i)) = i, so the
+selection is plain exact mutual matching; non-zero values of D are not used
+to rank or accept matches.
 
 ---
 
 ## 8. Camera Projection
 
-Lab 6.
+Pinhole model, no skew.
 
-### Coordinate Systems
-
-World coordinates:
+### Extrinsics
 
 $$
-P_w=
-\begin{bmatrix}
-X_w\\
-Y_w\\
-Z_w
-\end{bmatrix}
+P_c=RP_w+t,
+\qquad
+R\in SO(3),\ t\in\mathbb{R}^{3}
 $$
-
-Camera coordinates:
-
-$$
-P_c=
-\begin{bmatrix}
-X_c\\
-Y_c\\
-Z_c
-\end{bmatrix}
-$$
-
-Normalized image coordinates:
-
-$$
-s=
-\begin{bmatrix}
-x\\
-y
-\end{bmatrix}
-$$
-
-Pixel coordinates:
-
-$$
-m=
-\begin{bmatrix}
-u\\
-v
-\end{bmatrix}
-$$
-
-### Extrinsic Transformation
-
-The transformation from the world frame to the camera
-frame is:
-
-$$
-P_c=RP_w+t
-$$
-
-Where:
-
-$$
-R\in\mathbb{R}^{3\times3}
-$$
-
-$$
-t\in\mathbb{R}^{3\times1}
-$$
-
-Using homogeneous world coordinates:
-
-$$
-\begin{bmatrix}
-X_c\\
-Y_c\\
-Z_c
-\end{bmatrix}
-=
-[R\mid t]
-\begin{bmatrix}
-X_w\\
-Y_w\\
-Z_w\\
-1
-\end{bmatrix}
-$$
-
-The extrinsic transformation preserves the physical 3D
-nature of the point.
 
 ### Perspective Division
 
 $$
-x=\frac{X_c}{Z_c}
-$$
-
-$$
+x=\frac{X_c}{Z_c},
+\qquad
 y=\frac{Y_c}{Z_c}
 $$
 
-In homogeneous normalized image coordinates:
+(x, y) are normalized image coordinates (dimensionless). They fix the viewing
+ray through the optical center but lose depth; Z_c > 0 for a visible point.
 
-$$
-\begin{bmatrix}
-x\\
-y\\
-1
-\end{bmatrix}
-=
-\frac{1}{Z_c}
-\begin{bmatrix}
-X_c\\
-Y_c\\
-Z_c
-\end{bmatrix}
-$$
-
-Perspective division requires positive nonzero depth for
-a visible point in front of the camera.
-
-Normalized coordinates are dimensionless.
-
-Perspective division preserves the viewing ray but loses
-absolute depth information.
-
-### Camera Intrinsic Matrix
-
-Assuming zero skew:
+### Intrinsics
 
 $$
 K=
@@ -742,1692 +330,877 @@ K=
 f_x&0&c_x\\
 0&f_y&c_y\\
 0&0&1
-\end{bmatrix}
-$$
-
-Where:
-
-- fx: Horizontal focal length in pixels.
-- fy: Vertical focal length in pixels.
-- cx: Horizontal principal point in pixels.
-- cy: Vertical principal point in pixels.
-
-### Intrinsic Transformation
-
-$$
-\begin{bmatrix}
-u\\
-v\\
-1
-\end{bmatrix}
-=
-K
-\begin{bmatrix}
-x\\
-y\\
-1
-\end{bmatrix}
-$$
-
-Expanding:
-
-$$
-u=f_xx+c_x
-$$
-
-$$
+\end{bmatrix},
+\qquad
+u=f_xx+c_x,
+\qquad
 v=f_yy+c_y
 $$
 
-### Complete Camera Projection
+### Complete Projection
 
 $$
 Z_c
-\begin{bmatrix}
-u\\
-v\\
-1
-\end{bmatrix}
+\begin{bmatrix}u\\v\\1\end{bmatrix}
 =
 K[R\mid t]
-\begin{bmatrix}
-X_w\\
-Y_w\\
-Z_w\\
-1
-\end{bmatrix}
+\begin{bmatrix}X_w\\Y_w\\Z_w\\1\end{bmatrix}
 $$
 
-The full transformation chain is:
+### Camera Used
 
-    World coordinates
-          |
-          v
-    Extrinsic transformation
-          |
-          v
-    3D camera coordinates
-          |
-          v
-    Perspective division
-          |
-          v
-    Normalized image coordinates
-          |
-          v
-    Intrinsic transformation
-          |
-          v
-    Pixel coordinates
+RealSense D435i color stream at 640 x 480. The pipeline uses the calibrated
+intrinsics reported by the active stream (`RealSenseCamera.get_intrinsics`):
 
-These equations assume an undistorted pinhole camera.
+$$
+f_x=612.37,\quad f_y=612.63,\quad c_x=320.70,\quad c_y=248.30\quad\text{(pixels)}
+$$
+
+The stream reports zero distortion coefficients, so there is no undistortion
+step and the pinhole equations apply directly. The same values are the
+defaults of `pixel2normalized`. Depth is aligned to the color stream, so it
+shares these intrinsics.
 
 ---
 
 ## 9. Pixel Coordinate Normalization
 
-Lab 6.
+Code: `vision/geometry.py`, `pixel2normalized`.
 
 ViT-VS paper: Section III-C, Equations 5 and 7.
 
-Given native pixel coordinates:
+Inverse intrinsics for native pixels (u, v):
 
 $$
-m=
-\begin{bmatrix}
-u\\
-v
-\end{bmatrix}
-$$
-
-Apply the inverse intrinsic transformation:
-
-$$
-\begin{bmatrix}
-x\\
-y\\
-1
-\end{bmatrix}
-=
-K^{-1}
-\begin{bmatrix}
-u\\
-v\\
-1
-\end{bmatrix}
-$$
-
-For an undistorted zero-skew pinhole camera:
-
-$$
-x=\frac{u-c_x}{f_x}
-$$
-
-$$
+\begin{bmatrix}x\\y\\1\end{bmatrix}=K^{-1}\begin{bmatrix}u\\v\\1\end{bmatrix}
+\quad\Longrightarrow\quad
+x=\frac{u-c_x}{f_x},
+\qquad
 y=\frac{v-c_y}{f_y}
 $$
 
-These equations are equivalent to explicitly multiplying
-by the inverse intrinsic matrix.
+The scalar form needs no matrix inverse. Every point P_c = Z [x, y, 1]^T with
+Z > 0 lies on the same viewing ray; depth comes from the depth camera
+(Section 11).
 
-No matrix inversion is necessary when using the expanded
-scalar equations.
-
-### Physical Interpretation
-
-The normalized coordinate represents a viewing ray:
-
-$$
-r=
-\begin{bmatrix}
-x\\
-y\\
-1
-\end{bmatrix}
-$$
-
-It does not provide a unique physical 3D point.
-
-Every point of the form:
-
-$$
-P_c=Zr
-$$
-
-for positive Z lies along the same viewing ray.
-
-### Example
-
-Hypothetical intrinsics:
-
-$$
-K=
-\begin{bmatrix}
-600&0&320\\
-0&600&240\\
-0&0&1
-\end{bmatrix}
-$$
-
-Pixel point:
-
-$$
-(u,v)=(440,180)
-$$
-
-Normalized coordinates:
-
-$$
-x=\frac{440-320}{600}=0.2
-$$
-
-$$
-y=\frac{180-240}{600}=-0.1
-$$
-
-Result:
-
-$$
-(x,y)=(0.2,-0.1)
-$$
-
-Actual camera intrinsics must be retrieved from the active
-RealSense stream rather than hardcoded from this example.
-
-### Related Function
-
-- pixel2normalized()
+Both desired and current points are normalized with the same K, because both
+images come from the same camera at 640 x 480.
 
 ---
 
-## 10. Image Resize Geometry
+## 10. From Patch Index to Native Pixels
 
-Lab 6.
+Code: `IBVSPipeline.patches_to_native` = `patch2grid` -> `grid2pixel` ->
+`resized2original`.
 
-DINOv2 features are extracted from resized images.
+DINOv2 sees the squashed 308 x 308 image, so patch centers must be mapped
+back to the 640 x 480 camera image before using the camera intrinsics.
 
-Their patch-center coordinates are not automatically
-expressed in the original camera pixel geometry.
+### Inverse Resize (half-pixel convention)
 
-Let:
-
-- W and H be original image dimensions.
-- W' and H' be resized image dimensions.
-
-### Forward Scaling Factors
+A resize that maps the full image onto the full output image maps pixel
+centers as u' = (u + 0.5) W'/W - 0.5. Its inverse, applied per axis
+(`resized2original`, which takes sizes as (W, H)):
 
 $$
-s_x=\frac{W'}{W}
-$$
-
-$$
-s_y=\frac{H'}{H}
-$$
-
-### Forward Resize Mapping
-
-Using the half-pixel center convention:
-
-$$
-u'=s_x(u+0.5)-0.5
-$$
-
-$$
-v'=s_y(v+0.5)-0.5
-$$
-
-### Inverse Resize Mapping
-
-$$
-u=(u'+0.5)\frac{W}{W'}-0.5
-$$
-
-$$
+u=(u'+0.5)\frac{W}{W'}-0.5,
+\qquad
 v=(v'+0.5)\frac{H}{H'}-0.5
 $$
 
-### Simplified Approximation
-
-The initial learning exercise used:
-
-$$
-u\approx u'\frac{W}{W'}
-$$
+With W/W' = 640/308 = 2.078 and H/H' = 480/308 = 1.558 the scale is not
+uniform. Substituting the patch center of Section 3:
 
 $$
-v\approx v'\frac{H}{H'}
+u=(14c+7)\frac{640}{308}-0.5,
+\qquad
+v=(14r+7)\frac{480}{308}-0.5
 $$
 
-The half-pixel form is preferred for the selected
-full-frame resize convention.
+The reference code uses idx * 14 + 7 scaled without the -0.5 (and rounded),
+so its feature locations differ from ours by about 0.5 px.
 
-Cropping, padding, rectification, or a different resize
-sampling convention requires a corresponding transform.
+### Patch Size in Native Pixels
 
-### Method A: Transform Pixel Coordinates
-
-Map model coordinates to native camera coordinates:
+One patch spans
 
 $$
-(u',v')\rightarrow(u,v)
+\frac{14\,W}{308}=29.1\ \text{px}
+\quad\text{by}\quad
+\frac{14\,H}{308}=21.8\ \text{px}
 $$
 
-Then use the original camera intrinsics:
+at 640 x 480 (`PipelineConfig.patch_size_px`). This is the unit of the
+convergence criterion (Section 19).
 
-$$
-x=\frac{u-c_x}{f_x}
-$$
+### Why Map Pixels, Not Intrinsics
 
-$$
-y=\frac{v-c_y}{f_y}
-$$
-
-This is the selected approach for our project.
-
-Advantages:
-
-- Original camera calibration is preserved.
-- Native coordinates are available for depth lookup.
-- Only selected feature points need transformation.
-- No image reconstruction is necessary.
-
-### Method B: Transform Camera Intrinsics
-
-Instead of transforming pixel coordinates, adjust the
-intrinsic matrix to the resized image geometry.
-
-$$
-f'_x=s_xf_x
-$$
-
-$$
-f'_y=s_yf_y
-$$
-
-$$
-c'_x=s_x(c_x+0.5)-0.5
-$$
-
-$$
-c'_y=s_y(c_y+0.5)-0.5
-$$
-
-The resized intrinsic matrix becomes:
-
-$$
-K'=
-\begin{bmatrix}
-f'_x&0&c'_x\\
-0&f'_y&c'_y\\
-0&0&1
-\end{bmatrix}
-$$
-
-Normalized coordinates:
-
-$$
-x=\frac{u'-c'_x}{f'_x}
-$$
-
-$$
-y=\frac{v'-c'_y}{f'_y}
-$$
-
-### Equivalence of Both Methods
-
-Define the resize transformation:
-
-$$
-A=
-\begin{bmatrix}
-s_x&0&\frac{s_x-1}{2}\\
-0&s_y&\frac{s_y-1}{2}\\
-0&0&1
-\end{bmatrix}
-$$
-
-The resized pixel coordinates satisfy:
-
-$$
-m'=Am
-$$
-
-The resized intrinsic matrix is:
-
-$$
-K'=AK
-$$
-
-Therefore:
-
-$$
-K'^{-1}m'
-=
-(AK)^{-1}Am
-$$
-
-$$
-=K^{-1}A^{-1}Am
-$$
-
-$$
-=K^{-1}m
-$$
-
-Both methods recover the same normalized viewing ray
-when the transformations are consistent.
-
-Changing DINOv2 resolution does not change the original
-camera intrinsic matrix.
-
-However, changing model resolution may change which
-patch centers and correspondences are selected.
-
-### Related Functions
-
-- resized2original()
-- pixel2normalized()
-- patches2normalized()
+The alternative is to rescale K to the 308 x 308 image (K' = A K, with A the
+resize map m' = A m). Then K'^{-1} m' = K^{-1} A^{-1} A m = K^{-1} m, so both
+give the same normalized coordinates. Mapping pixels is used because native
+pixels are also needed for the depth lookup and the convergence check, and
+the calibrated K stays untouched.
 
 ---
 
-## 11. Spatial Feature Error
+## 11. Depth Association and Filtering
 
-Labs 5 and 6.
-
-ViT-VS paper: Section III-C, Equation 5.
-
-For N matched features:
-
-### Desired Feature Vector
-
-$$
-s^*=
-\begin{bmatrix}
-x_1^*\\
-y_1^*\\
-x_2^*\\
-y_2^*\\
-\vdots\\
-x_N^*\\
-y_N^*
-\end{bmatrix}
-$$
-
-### Current Feature Vector
-
-$$
-s=
-\begin{bmatrix}
-x_1\\
-y_1\\
-x_2\\
-y_2\\
-\vdots\\
-x_N\\
-y_N
-\end{bmatrix}
-$$
-
-### Feature Error
-
-$$
-e=s-s^*
-$$
-
-Expanded:
-
-$$
-e=
-\begin{bmatrix}
-x_1-x_1^*\\
-y_1-y_1^*\\
-x_2-x_2^*\\
-y_2-y_2^*\\
-\vdots\\
-x_N-x_N^*\\
-y_N-y_N^*
-\end{bmatrix}
-$$
-
-Dimensions:
-
-$$
-e\in\mathbb{R}^{2N\times1}
-$$
-
-The normalized feature error is dimensionless.
-
-### PyTorch Implementation
-
-    error = (
-        current_normalized - desired_normalized
-    ).reshape(-1, 1)
-
-### Pixel Error Versus Normalized Error
-
-Pixel error:
-
-$$
-e_{\mathrm{pixel}}=
-\begin{bmatrix}
-u-u^*\\
-v-v^*
-\end{bmatrix}
-$$
-
-Normalized error:
-
-$$
-e_{\mathrm{normalized}}=
-\begin{bmatrix}
-x-x^*\\
-y-y^*
-\end{bmatrix}
-$$
-
-When both images share the same calibrated geometry:
-
-$$
-x-x^*=\frac{u-u^*}{f_x}
-$$
-
-$$
-y-y^*=\frac{v-v^*}{f_y}
-$$
-
-When their geometries differ, normalize each endpoint
-independently before calculating the error.
-
-The normalized-coordinate interaction matrix must be used
-with normalized-coordinate error.
-
-### Error Ordering
-
-The required ordering is:
-
-    [dx1, dy1, dx2, dy2, ..., dxN, dyN]^T
-
-This ordering must match the interaction matrix rows.
-
-### Related Function
-
-- compute_feature_error()
-
----
-
-## 12. Depth Association
-
-Lab 7.
+Code: `camera/depth.py` (`get_feature_depths`),
+`ibvs/interaction_matrix.py` (`filter_valid_depths`).
 
 ViT-VS paper: Section III-C, Equations 6 and 7.
 
-### Axial Depth
+### Depth Lookup
 
-The required depth Z is the physical coordinate along
-the camera optical axis.
+Depth is read only for the current image, at each current matched pixel:
 
-Units:
+1. Round the native patch center (u, v) to the nearest integer pixel.
+2. If it lies inside the image, read `depth_frame.get_distance(u, v)` from
+   the depth frame aligned to the color image. This already returns meters
+   (raw z16 value times the depth scale 0.001), so the scale is not applied
+   again.
+3. A non-finite or non-positive reading, or a pixel outside the image, gives
+   Z = 0, which marks the depth as invalid.
 
-$$
-Z\text{ in meters}
-$$
+The RealSense value is axial depth Z (along the optical axis), which is what
+the interaction matrix needs. It differs from the Euclidean range
+r = Z sqrt(x^2 + y^2 + 1).
 
-### Raw Depth Conversion
-
-For a raw integer depth measurement d and depth scale s_z:
-
-$$
-Z=d\,s_z
-$$
-
-Where s_z is measured in meters per raw depth count.
-
-The RealSense get_distance() API already returns a
-metric depth value.
-
-Do not apply the depth scale twice.
-
-### Recovering 3D Camera Coordinates
-
-Given normalized image coordinates:
+With depth, the current feature is the 3D point
 
 $$
-x=\frac{X_c}{Z}
+P_c=Z\begin{bmatrix}x\\y\\1\end{bmatrix}
 $$
 
-$$
-y=\frac{Y_c}{Z}
-$$
+Known limitation: a single pixel at the patch center is used. A depth hole
+or an edge between foreground and background at that pixel gives a wrong or
+missing depth for the whole patch; there is no neighbourhood averaging.
 
-Then:
+### Depth Filter
 
-$$
-X_c=xZ
-$$
+`filter_valid_depths` keeps correspondence k only if
 
 $$
-Y_c=yZ
+\operatorname{isfinite}(Z_k)
+\ \land\
+0.3\ \text{m}\le Z_k\le1.0\ \text{m}
+\ \land\
+(x_k,y_k),\ (x_k^*,y_k^*)\ \text{finite}
 $$
 
-The complete camera point is:
+Invalid readings (Z = 0) fail the range test. The same boolean mask is
+applied to the desired points, the current points and the depths, so pairs
+stay aligned and in their original order. This leaves N <= M features.
+
+The reference code instead sets invalid depths to 100 m and keeps the
+features.
+
+If fewer than 3 matches (before the filter) or fewer than 3 valid features
+(after it) remain, the step fails (Section 20).
+
+---
+
+## 12. Feature Error
+
+Code: `ibvs/interaction_matrix.py`, `compute_feature_error`.
+
+ViT-VS paper: Section III-C, Equation 5.
+
+For the N valid features, interleaved per feature:
 
 $$
-P_c=
-Z
-\begin{bmatrix}
-x\\
-y\\
-1
-\end{bmatrix}
+s=\begin{bmatrix}x_1\\y_1\\\vdots\\x_N\\y_N\end{bmatrix},
+\qquad
+s^*=\begin{bmatrix}x_1^*\\y_1^*\\\vdots\\x_N^*\\y_N^*\end{bmatrix},
+\qquad
+e=s-s^*\in\mathbb{R}^{2N\times1}
 $$
 
-### Axial Depth Versus Euclidean Range
+e is current minus desired, in normalized (dimensionless) coordinates:
 
-Euclidean distance from the optical center:
+    e = (current_normalized - desired_normalized).reshape(-1, 1)
+      = [x1 - x1*, y1 - y1*, x2 - x2*, y2 - y2*, ...]^T
 
-$$
-r=\sqrt{X_c^2+Y_c^2+Z^2}
-$$
-
-Substituting normalized coordinates:
+The interleaved order matches the row order of L (Section 14). Since both
+images use the same K,
 
 $$
-r=Z\sqrt{x^2+y^2+1}
+x-x^*=\frac{u-u^*}{f_x},
+\qquad
+y-y^*=\frac{v-v^*}{f_y}
 $$
-
-Therefore, axial depth and Euclidean range are generally
-not equal.
-
-The interaction matrix requires axial depth Z.
-
-### Per-Feature Geometry
-
-Every current feature must provide:
-
-$$
-(x_i,y_i,Z_i)
-$$
-
-Tensor dimensions:
-
-    Normalized features: (N, 2)
-    Feature depths:      (N,)
-
-### Validity Conditions
-
-Each depth must satisfy:
-
-$$
-Z_i>0
-$$
-
-Additionally, it must be:
-
-- Finite.
-- Within the operating depth range.
-- Associated with the correct physical surface.
-- Registered to the current RGB feature.
-- Acquired at the appropriate frame time.
-
-The same validity mask must be applied to all paired
-desired and current features.
-
-### Related Functions
-
-- get_feature_depths()
-- filter_invalid_depth()
-- estimate_neighborhood_depth()
 
 ---
 
 ## 13. Camera Velocity and Rigid-Body Motion
 
-Lab 8.
-
-The camera velocity vector is:
+The camera velocity (twist) in the camera optical frame, at the optical
+center:
 
 $$
 v_c=
-\begin{bmatrix}
-v_x\\
-v_y\\
-v_z\\
-\omega_x\\
-\omega_y\\
-\omega_z
-\end{bmatrix}
+\begin{bmatrix}v\\\omega\end{bmatrix}
+=
+\begin{bmatrix}v_x&v_y&v_z&\omega_x&\omega_y&\omega_z\end{bmatrix}^T
+\in\mathbb{R}^{6\times1}
 $$
 
-Dimensions:
+in m/s and rad/s. A world point that is stationary, seen from the moving
+camera, moves in camera coordinates as
 
 $$
-v_c\in\mathbb{R}^{6\times1}
+\dot P_c=-v-\omega\times P_c
 $$
 
-Linear velocity:
+Component-wise:
 
 $$
-v=
-\begin{bmatrix}
-v_x\\
-v_y\\
-v_z
-\end{bmatrix}
+\begin{aligned}
+\dot X&=-v_x-\omega_yZ+\omega_zY\\
+\dot Y&=-v_y-\omega_zX+\omega_xZ\\
+\dot Z&=-v_z-\omega_xY+\omega_yX
+\end{aligned}
 $$
-
-Angular velocity:
-
-$$
-\omega=
-\begin{bmatrix}
-\omega_x\\
-\omega_y\\
-\omega_z
-\end{bmatrix}
-$$
-
-Linear units: meters per second.
-
-Angular units: radians per second.
-
-For a stationary world point observed by a moving camera:
-
-$$
-\dot{P}_c=-v-\omega\times P_c
-$$
-
-The negative sign appears because a positive camera
-translation produces an opposite apparent motion of a
-stationary point in camera coordinates.
 
 ---
 
 ## 14. Interaction Matrix
 
-Lab 8.
+Code: `ibvs/interaction_matrix.py`, `interaction_matrix`.
 
 ViT-VS paper: Section III-C, Equations 7 and 8.
 
-The interaction matrix relates camera velocity to the
-time derivative of normalized image features.
+The interaction matrix relates the camera velocity to the rate of change of
+the normalized features:
 
 $$
-\dot{s}=Lv_c
+\dot s=L\,v_c
 $$
 
-### Derivation Starting Point
+### Derivation
 
-Normalized image coordinates:
-
-$$
-x=\frac{X}{Z}
-$$
+From x = X/Z and y = Y/Z, the quotient rule gives
 
 $$
-y=\frac{Y}{Z}
+\dot x=\frac{\dot X-x\dot Z}{Z},
+\qquad
+\dot y=\frac{\dot Y-y\dot Z}{Z}
 $$
 
-Differentiate using the quotient rule:
+Substituting Section 13 and X = xZ, Y = yZ:
 
 $$
-\dot{x}
-=
-\frac{\dot{X}Z-X\dot{Z}}{Z^2}
+\begin{aligned}
+\dot x&=-\frac{v_x}{Z}+\frac{x\,v_z}{Z}+xy\,\omega_x-(1+x^2)\,\omega_y+y\,\omega_z\\
+\dot y&=-\frac{v_y}{Z}+\frac{y\,v_z}{Z}+(1+y^2)\,\omega_x-xy\,\omega_y-x\,\omega_z
+\end{aligned}
 $$
 
-$$
-\dot{y}
-=
-\frac{\dot{Y}Z-Y\dot{Z}}{Z^2}
-$$
-
-Equivalent expressions:
-
-$$
-\dot{x}
-=
-\frac{\dot{X}-x\dot{Z}}{Z}
-$$
-
-$$
-\dot{y}
-=
-\frac{\dot{Y}-y\dot{Z}}{Z}
-$$
-
-Substitute the stationary-point camera motion equation:
-
-$$
-\dot{P}_c=-v-\omega\times P_c
-$$
-
-### Per-Feature Interaction Matrix
-
-For feature i:
+### Per-Feature Matrix
 
 $$
 L_i=
 \begin{bmatrix}
--\frac{1}{Z_i}
-&0
-&\frac{x_i}{Z_i}
-&x_iy_i
-&-(1+x_i^2)
-&y_i
-\\
-0
-&-\frac{1}{Z_i}
-&\frac{y_i}{Z_i}
-&1+y_i^2
-&-x_iy_i
-&-x_i
+-\frac{1}{Z_i}&0&\frac{x_i}{Z_i}&x_iy_i&-(1+x_i^2)&y_i\\
+0&-\frac{1}{Z_i}&\frac{y_i}{Z_i}&1+y_i^2&-x_iy_i&-x_i
 \end{bmatrix}
+\in\mathbb{R}^{2\times6}
 $$
 
-Dimensions:
+Columns follow [v_x, v_y, v_z, w_x, w_y, w_z]. The translational columns
+depend on depth; the rotational columns depend only on (x, y).
+
+### Stacked Matrix
 
 $$
-L_i\in\mathbb{R}^{2\times6}
+L=\begin{bmatrix}L_1\\L_2\\\vdots\\L_N\end{bmatrix}\in\mathbb{R}^{2N\times6}
 $$
 
-The feature velocity is:
+Rows are interleaved [x_1, y_1, x_2, y_2, ...], the same order as e. For 24
+valid features, L is 48 x 6.
+
+### Which (s, Z) Is Used
+
+The code uses the current-feature form
 
 $$
-\begin{bmatrix}
-\dot{x}_i\\
-\dot{y}_i
-\end{bmatrix}
-=
-L_iv_c
+L=L_e(s,Z)
 $$
 
-### Translational Components
+with the current normalized coordinates s and the current depths Z from
+Section 11. The desired-feature form L_e(s*, Z*) and the average of the two
+are not used; no desired depth is measured.
 
-The first three columns correspond to:
+`interaction_matrix` rejects empty input, non-finite coordinates, and depths
+that are non-finite or <= 0, and checks the result is finite.
 
-- Translation along camera x.
-- Translation along camera y.
-- Translation along camera z.
+### Sign Check
 
-These columns depend on depth.
-
-### Rotational Components
-
-The last three columns correspond to:
-
-- Rotation around camera x.
-- Rotation around camera y.
-- Rotation around camera z.
-
-These columns depend on normalized image coordinates,
-but not on feature depth.
-
-### Complete Interaction Matrix
-
-Stack all per-feature matrices vertically:
+At the principal point (x = y = 0), pure translation v_x gives
 
 $$
-L=
-\begin{bmatrix}
-L_1\\
-L_2\\
-\vdots\\
-L_N
-\end{bmatrix}
+\dot x=-\frac{v_x}{Z}
 $$
 
-Dimensions:
-
-$$
-L\in\mathbb{R}^{2N\times6}
-$$
-
-For 24 valid features:
-
-$$
-L\in\mathbb{R}^{48\times6}
-$$
-
-### Sign Verification
-
-At the principal point:
-
-$$
-x=0,\quad y=0
-$$
-
-For pure horizontal camera translation:
-
-$$
-\dot{x}=-\frac{v_x}{Z}
-$$
-
-A positive camera x translation causes the stationary
-feature to move toward the left in the image.
-
-This provides an important implementation sign test.
-
-### Related Function
-
-- compute_interaction_matrix()
+so moving the camera to the right moves a stationary feature to the left in
+the image.
 
 ---
 
-## 15. Matrix Rank and Observability
+## 15. Rank and Conditioning
 
-Labs 8 and 9.
+Code: `ibvs/controller.py`, `validate_interaction_matrix`.
 
-The interaction matrix has six columns:
-
-$$
-L\in\mathbb{R}^{2N\times6}
-$$
-
-For all six camera velocity components to be independently
-observable, the matrix must have full column rank:
+All six velocity components are determined only if L has full column rank:
 
 $$
 \operatorname{rank}(L)=6
 $$
 
-Since each feature contributes two scalar equations,
-at least three features are necessary for rank six.
-
-However, three features alone do not guarantee full rank.
-
-Feature arrangement, depth, and geometric degeneracy
-also influence rank.
+Each feature gives two rows, so at least 3 features are needed (the code
+requires N >= 3); 3 or more features can still be degenerate (for example,
+nearly collinear points).
 
 ### Singular Values
 
-Let:
-
 $$
-L=U\Sigma V^T
-$$
-
-Singular values:
-
-$$
-\sigma_1\geq\sigma_2\geq\cdots\geq\sigma_6
+L=U\Sigma V^T,
+\qquad
+\sigma_1\ge\sigma_2\ge\cdots\ge\sigma_6\ge0
 $$
 
-assuming there are at least six rows.
+### Checks Applied
 
-Small singular values indicate weakly observable
-motion directions.
-
-### Condition Number
-
-For a full-column-rank matrix:
+Numerical rank: singular values above a relative tolerance,
 
 $$
-\kappa_2(L)=\frac{\sigma_{\max}}{\sigma_{\min}}
+\operatorname{rank}(L)=\#\{\,k:\sigma_k>10^{-6}\,\sigma_1\,\}=6
 $$
 
-A large condition number indicates increased sensitivity
-to measurement noise and numerical errors.
+Condition number:
 
-The translational and rotational columns have different
-physical units.
+$$
+\kappa(L)=\frac{\sigma_{\max}}{\sigma_{\min}}\le1000
+$$
 
-Meaningful conditioning comparisons require a documented
-column scaling or motion weighting convention.
+Non-finite singular values, rank < 6, or kappa > 1000 make
+`compute_camera_velocity` raise; the step then outputs zero velocity with
+valid = False and resets the EMA (Section 20).
 
-### Related Functions
-
-- torch.linalg.svdvals()
-- torch.linalg.matrix_rank()
-- validate_interaction_matrix()
+The condition number is computed on L as is. Its translational columns
+(units 1/m) and rotational columns (dimensionless) are not rescaled, so the
+1000 threshold depends on the working depth range; it is a safety check, not
+a unit-independent measure.
 
 ---
 
 ## 16. Moore-Penrose Pseudoinverse
 
-Lab 9.
-
-The interaction matrix is generally rectangular.
+L is 2N x 6 with 2N >= 6, so it has no ordinary inverse. The pseudoinverse:
 
 $$
-L\in\mathbb{R}^{2N\times6}
+L^+=V\Sigma^+U^T\in\mathbb{R}^{6\times2N},
+\qquad
+\sigma_k^+=
+\begin{cases}
+1/\sigma_k & \sigma_k>10^{-6}\sigma_1\\
+0 & \text{otherwise}
+\end{cases}
 $$
 
-Therefore, an ordinary matrix inverse is not generally
-defined.
+computed with `torch.linalg.pinv(L, rtol=1e-6)`. After the rank check all six
+singular values pass the tolerance.
 
-Instead, use the Moore-Penrose pseudoinverse:
-
-$$
-L^+\in\mathbb{R}^{6\times2N}
-$$
-
-### SVD Representation
-
-$$
-L=U\Sigma V^T
-$$
-
-The pseudoinverse is:
-
-$$
-L^+=V\Sigma^+U^T
-$$
-
-The nonzero singular values are inverted:
-
-$$
-\sigma_i^+=\frac{1}{\sigma_i}
-$$
-
-Singular values below a selected numerical tolerance are
-treated as zero rather than inverted.
-
-### Least-Squares Interpretation
-
-For the equation:
-
-$$
-Lv=b
-$$
-
-The pseudoinverse solution is:
-
-$$
-v=L^+b
-$$
-
-It minimizes the least-squares residual:
-
-$$
-\|Lv-b\|_2
-$$
-
-Among equivalent least-squares solutions, it selects the
-minimum Euclidean norm solution under the chosen component
-scaling.
-
-### Full Column Rank Expression
-
-If L has full column rank:
+For L v = b, v = L^+ b minimizes ||L v - b||_2 (and has minimum norm among
+minimizers when L is rank-deficient). With full column rank
 
 $$
 L^+=(L^TL)^{-1}L^T
 $$
 
-This expression should not be implemented using an explicit
-matrix inverse without a numerical justification.
-
-SVD-based pseudoinverse or suitable least-squares solvers
-are generally preferred.
-
-### Related Functions
-
-- torch.linalg.pinv()
-- torch.linalg.lstsq()
-- torch.linalg.svdvals()
+but the code uses the SVD form, which avoids forming L^T L (that would square
+the condition number).
 
 ---
 
 ## 17. IBVS Control Law
 
-Lab 9.
+Code: `ibvs/controller.py`, `compute_camera_velocity`.
 
 ViT-VS paper: Section III-C, Equation 6.
 
-The objective is to reduce the feature error:
+The desired features are fixed, so
 
 $$
-e=s-s^*
+\dot e=\dot s=L\,v_c
 $$
 
-The desired image features remain constant:
+Imposing an exponential decrease of the error,
 
 $$
-\dot{s}^*=0
-$$
-
-Therefore:
-
-$$
-\dot{e}=\dot{s}
-$$
-
-Using the interaction matrix:
-
-$$
-\dot{e}=Lv_c
-$$
-
-### Desired Error Dynamics
-
-Choose exponential error reduction:
-
-$$
-\dot{e}=-\lambda e
-$$
-
-Where:
-
-$$
+\dot e=-\lambda e,
+\qquad
 \lambda>0
 $$
 
-The gain lambda has units of inverse seconds.
-
-Combining:
+gives L v_c = -lambda e, solved in the least-squares sense:
 
 $$
-Lv_c=-\lambda e
+\boxed{v_c=-\lambda\,L^+e},
+\qquad
+\lambda=0.03
 $$
 
-Applying the pseudoinverse:
+Dimensions:
 
 $$
-v_c=-\lambda L^+e
+(6,1)=(6,2N)(2N,1),
+\qquad
+\text{e.g. }(6,48)(48,1)\text{ for }N=24
 $$
 
-### Final Control Law
+With the exact L, the closed loop is
 
 $$
-\boxed{
-v_c=-\lambda L^+e
-}
+\dot e=-\lambda LL^+e
 $$
 
-### Tensor Dimensions
+LL^+ projects onto the column space of L, so the part of e in that space
+decays as e^{-lambda t}. With more than 3 features (2N > 6), e generally
+has a component outside the column space that this controller cannot remove,
+and convergence is local only.
 
-$$
-(6,1)=(6,2N)(2N,1)
-$$
+In practice convergence also depends on correct matches, depth accuracy,
+calibration, the control rate, and how well the arm follows the command. The
+result is checked for finiteness before it is returned.
 
-For 24 valid features:
-
-$$
-(6,1)=(6,48)(48,1)
-$$
-
-### Expected Local Error Dynamics
-
-With the exact interaction matrix:
-
-$$
-\dot{e}=-\lambda LL^+e
-$$
-
-The matrix LL^+ projects the error onto the column
-space of L.
-
-If the error lies within that space:
-
-$$
-\dot{e}=-\lambda e
-$$
-
-Under ideal conditions:
-
-$$
-e(t)=e(0)e^{-\lambda t}
-$$
-
-Actual convergence also depends on:
-
-- Correspondence correctness.
-- Depth accuracy.
-- Camera calibration.
-- Interaction matrix approximation.
-- Numerical conditioning.
-- Controller update rate.
-- Achievable robot motion.
-- Initial camera pose.
-
-IBVS does not guarantee global convergence for arbitrary
-starting conditions.
-
-### Related Function
-
-- compute_camera_velocity()
+IBVS math (normalized points, depths, e, L, pseudoinverse, v_c) runs in
+float64 on the CPU.
 
 ---
 
-## 18. Velocity Stabilization
+## 18. Velocity Limits
 
-Lab 10.
+Code: `ibvs/controller.py`, `limit_camera_velocity`.
+
+The raw velocity is scaled by one common factor so that the linear and
+angular norms stay within limits:
+
+$$
+s_{\mathrm{lim}}=\min\left(1,\ \frac{v_{\max}}{\|v\|_2},\ \frac{\omega_{\max}}{\|\omega\|_2}\right),
+\qquad
+v_c^{\mathrm{lim}}=s_{\mathrm{lim}}\,v_c
+$$
+
+with v_max = 0.05 m/s and w_max = 0.2 rad/s (placeholders, to be set with the
+robot side). A ratio is only taken when the corresponding norm exceeds its
+limit.
+
+Because all six components are multiplied by the same factor, the direction
+of the twist is kept. The reference code clips each component separately,
+which can change the direction.
+
+The limit is applied before the EMA (Section 20). The EMA output is a convex
+combination of limited vectors (the first EMA output is itself a limited
+vector), and by the triangle inequality
+
+$$
+\|\alpha a+(1-\alpha)b\|\le\alpha\|a\|+(1-\alpha)\|b\|\le\max(\|a\|,\|b\|)
+$$
+
+so the smoothed command also respects both limits.
+
+---
+
+## 19. Convergence Criterion
+
+Code: `IBVSPipeline._apply_goal_and_ema`, `IBVSPipeline.median_patch_error`.
+
+Convergence is judged in the image, after the velocity limit and before the
+EMA. For each matched feature k with valid depth, the pixel offset between
+its current and desired native positions is expressed in patches per axis:
+
+$$
+\delta_k=
+\left(
+\frac{u_k-u_k^*}{14\,W/308},\ 
+\frac{v_k-v_k^*}{14\,H/308}
+\right),
+\qquad
+d_k=\|\delta_k\|_2
+$$
+
+One patch is 29.1 x 21.8 px at 640 x 480. The frame's error is
+
+$$
+d_{\mathrm{med}}=\operatorname{median}_k\,d_k
+$$
+
+If d_med <= 1.5 patches, a counter is increased; otherwise it is reset to
+zero. When the counter reaches 5 consecutive valid frames, the step reports
+converged, outputs zero velocity and clears the EMA state.
+
+The threshold of 1.5 patches (43.6 px horizontally, 32.7 px vertically)
+also accepts a one-patch diagonal offset; it is forgiving for hand tests and
+is expected to be tightened on the arm. The median makes the test robust to
+a few wrong matches.
+
+The reference code judges convergence from the ground-truth pose error in
+simulation, which is not available here.
+
+---
+
+## 20. Velocity Stabilization and Stop Behaviour
+
+Code: `ibvs/controller.py` (`velocity_stabilization`), `IBVSPipeline.step`.
 
 ViT-VS paper: Section III-D, Equation 9.
 
-Feature selection and depth measurements may change
-between successive control iterations.
-
-This can cause fluctuations in the calculated camera
-velocity.
-
-### Exponential Moving Average
+The random match selection (Section 6) and depth noise change the computed
+velocity from frame to frame. An exponential moving average smooths it:
 
 $$
-v_t^{\mathrm{smooth}}
-=
-\alpha v_t^{\mathrm{new}}
-+
-(1-\alpha)v_{t-1}^{\mathrm{smooth}}
+v_t=\alpha\,v_t^{\mathrm{new}}+(1-\alpha)\,v_{t-1},
+\qquad
+0<\alpha\le1,
+\qquad
+\alpha=0.8
 $$
 
-Where:
+where v_t^new is the limited velocity of this frame and v_{t-1} the previous
+smoothed output. alpha is the weight of the newest sample: alpha = 1 means no
+smoothing; smaller alpha smooths more and responds more slowly. The EMA has
+no time constant, so its physical response time depends on the loop rate.
 
-- alpha is the weight applied to the new command.
-- v_new is the newly calculated velocity.
-- v_previous is the previous smoothed velocity.
+### State Handling
 
-Valid smoothing range:
-
-$$
-0<\alpha\leq1
-$$
-
-Interpretation:
-
-- alpha = 1: No smoothing.
-- Large alpha: Faster response, weaker smoothing.
-- Small alpha: Slower response, stronger smoothing.
-
-The ViT-VS paper uses alpha = 0.8 as its standard
-experimental configuration.
-
-This value must be validated for our own control rate,
-robot dynamics, and safety limits.
-
-### Timing Consideration
-
-A fixed alpha produces different physical response times
-when the control-loop frequency changes.
-
-For an optional time-aware EMA:
-
-$$
-\alpha=1-e^{-\Delta t/\tau}
-$$
-
-Where:
-
-- Delta t is the elapsed time between iterations.
-- Tau is the desired filter time constant.
-
-This is an engineering extension, not a claim that the
-paper uses a time-varying alpha.
-
-### Stop Behavior
-
-When invalid measurements or a stop condition occurs,
-the smoothing filter must be bypassed.
-
-The previous velocity state must be reset.
-
-### Related Functions
-
-- smooth_velocity()
-- limit_velocity()
-- validate_velocity()
+- The first valid velocity after a reset passes through unsmoothed
+  (v_t = v_t^new), as in the reference code.
+- The EMA state is reset on any failure, on convergence, and when a new
+  desired image is set (`set_desired`); the failure and new-desired cases
+  also reset the convergence counter.
+- Failure means any of: fewer than 3 matches, fewer than 3 features with
+  valid depth, invalid L (rank, condition, non-finite values) or a
+  non-finite velocity. The output is then zero velocity with valid = False
+  and a reason; the zero bypasses the EMA. A zero velocity from a failure is
+  never reported as convergence.
+- Stale frame: if the frame number is not newer than the last processed
+  one, the step outputs zero velocity with valid = False but keeps the EMA
+  state and the convergence counter, since nothing new was measured.
 
 ---
 
-## 19. Initial Rotation Compensation
+## 21. Initial Rotation Compensation
 
-Lab 11.
+Code: `vision/init_rot_compensation.py` (`estimate_initial_rotation`),
+`IBVSPipeline.estimate_rotation`.
 
 ViT-VS paper: Section III-B, Equation 4.
 
-Pretrained vision transformer descriptors may exhibit
-rotational ambiguities.
+DINOv2 features are not rotation invariant, so a large initial roll about the
+optical axis can produce wrong matches. Before servoing, the code tests four
+digital rotations of the current image.
 
-Incorrect initial orientation can cause incorrect
-visual servoing convergence.
+### Candidates
 
-Candidate rotations:
-
-$$
-\Theta=\{0^\circ,90^\circ,180^\circ,-90^\circ\}
-$$
-
-For each candidate angle theta:
-
-1. Rotate the current image.
-2. Extract feature descriptors.
-3. Establish feature correspondences.
-4. Evaluate correspondence similarity.
-
-### Mean Similarity Score
-
-For N_theta selected correspondences:
+The current image is preprocessed to 308 x 308 (Section 2) and rotated with
+`torch.rot90` on the image axes, k in (0, 1, 2, -1) (k = -1 is the same as
+k = 3). Positive k rotates the displayed image counter-clockwise. Each k
+corresponds to a camera rotation about +z:
 
 $$
-J(\theta)
-=
-\frac{1}{N_\theta}
-\sum_{i=1}^{N_\theta}
-\operatorname{CoSim}
-(f_{d,i},f_{c,i}^{\theta})
+\theta\in\{0^\circ,\ 90^\circ,\ 180^\circ,\ -90^\circ\}
 $$
 
-### Optimal Rotation
+with positive theta = clockwise when seen from behind the camera
+(right-hand rule about +z), which turns the image content counter-clockwise.
+The sign was checked by hand: rolling the camera counter-clockwise from the
+desired view gives +90, i.e. the arm should roll it back clockwise.
+
+### Score
+
+For each candidate, binned descriptors (same features as the main loop) are
+matched to the cached desired descriptors with exact mutual nearest
+neighbours (Section 6), with no threshold and no random sampling. With
+mutual set M_theta and forward scores a_i:
 
 $$
-\theta^*
-=
-\arg\max_{\theta\in\Theta}J(\theta)
+J(\theta)=
+\begin{cases}
+\dfrac{1}{|\mathcal M_\theta|}\displaystyle\sum_{i\in\mathcal M_\theta}a_i^{\theta} & |\mathcal M_\theta|\ge24\\[2ex]
+-\infty & \text{otherwise}
+\end{cases}
 $$
 
-The selected angle is the preferred rotation candidate.
+$$
+\theta^*=\arg\max_{\theta}J(\theta)
+$$
 
-Match count and score ambiguity should be considered
-when comparing candidate orientations.
+If every candidate is -inf, the estimate fails. The margin J(theta*) minus
+the second-best finite score is shown to the user (infinite if only one
+candidate is finite) as a measure of how clear the choice is. The arm is then
+asked to rotate the camera by theta* about its optical axis.
 
-An empty correspondence set does not define a valid
-mean similarity score.
+### Known Limitation
 
-Digital image rotation sign must be verified against
-the physical camera rotation convention.
-
-### Related Function
-
-- estimate_initial_rotation()
+The image is squashed to a square before rot90. For the +-90 deg candidates
+the horizontal and vertical squash factors (308/640 and 308/480) swap axes,
+so the rotated content is stretched by 640/480 = 4/3 along one axis compared
+with what a real 90 deg camera roll would produce, so the four candidates are
+not compared on equal terms.
 
 ---
 
-## 20. Camera-to-Robot Integration
+## 22. Camera-to-Robot Integration (background, robot side)
 
-Robot kinematics responsibility: Alex.
+Background for the robot side (Alex, Raspberry Pi 5); not implemented in
+this repo. This repo stops at v_c in the camera optical frame at the optical
+center.
 
-The vision subsystem produces a camera twist:
+### Rotating the Twist
 
-$$
-v_c\in\mathbb{R}^{6\times1}
-$$
-
-The robot controller must transform the twist into the
-appropriate robot coordinate frame.
-
-### Rotation of Velocity Components
-
-For the same physical reference point:
+For the same reference point, with R_bc rotating camera-frame vectors into
+the base frame:
 
 $$
-v_b=R_{bc}v_c^{\mathrm{linear}}
+v_b=R_{bc}\,v,
+\qquad
+\omega_b=R_{bc}\,\omega
 $$
-
-$$
-\omega_b=R_{bc}\omega_c
-$$
-
-Where R_bc rotates camera-frame vectors into base-frame
-vectors.
 
 ### Change of Reference Point
 
-For two points C and E on the same rigid body:
+For points C and E on the same rigid body, in a common frame:
 
 $$
 v_E=v_C+\omega\times(p_E-p_C)
 $$
 
-All vectors must be expressed in a common coordinate
-frame.
-
-Changing the coordinate axes and changing the reference
-point are different operations.
+Changing axes and changing the reference point are different operations.
 
 ### Robot Jacobian
 
-For m independently controllable robot joints:
+For m joints,
 
 $$
+v=J(q)\,\dot q,
+\qquad
 J(q)\in\mathbb{R}^{6\times m}
 $$
 
-Joint velocity vector:
-
-$$
-\dot{q}\in\mathbb{R}^{m\times1}
-$$
-
-Relationship:
-
-$$
-v=J(q)\dot{q}
-$$
-
-The Jacobian must use the correct coordinate frame and
-physical reference point.
-
-An unconstrained pseudoinverse candidate is:
-
-$$
-\dot{q}=J^+v
-$$
-
-Actual joint commands must account for:
-
-- Joint limits.
-- Velocity limits.
-- Singularities.
-- Mechanical constraints.
-- Achievable motion directions.
-- Hardware safety.
-
-### Underactuation
-
-If:
-
-$$
-m<6
-$$
-
-then:
-
-$$
-\operatorname{rank}(J)\leq m<6
-$$
-
-The robot cannot generally realize an arbitrary
-six-dimensional camera velocity.
-
-Achieved camera velocity:
-
-$$
-v_{\mathrm{achieved}}=J\dot{q}
-$$
-
-Unachievable residual:
-
-$$
-r_v=v_{\mathrm{requested}}-v_{\mathrm{achieved}}
-$$
-
-The handling of this residual must be agreed upon before
-physical closed-loop experiments.
+An unconstrained solution is q_dot = J^+ v; real commands must also respect
+joint and velocity limits, singularities and hardware safety. If m < 6, then
+rank(J) <= m < 6 and an arbitrary 6-D twist cannot be realized; the residual
+v_requested - J q_dot must be handled on the robot side. This project assumes
+the arm can follow all 6 components.
 
 ---
 
-## 21. Tensor Shape Summary
+## 23. Tensor Shape Summary
 
-| Quantity | Shape |
-|---|---|
-| Model input | (1, 3, 308, 308) |
-| Raw DINOv2 patch tokens | (1, 484, 384) |
-| Squeezed descriptors | (484, 384) |
-| Spatial descriptor grid | (22, 22, 384) |
-| PCA descriptors | (484, 3) |
-| Similarity matrix | (484, 484) |
-| Forward match indices | (484,) |
-| Reverse match indices | (484,) |
-| Valid desired indices | (N,) |
-| Valid current indices | (N,) |
-| Patch rows | (N,) |
-| Patch columns | (N,) |
-| Resized pixel coordinates | (N, 2) |
-| Native pixel coordinates | (N, 2) |
-| Normalized coordinates | (N, 2) |
-| Feature depths | (N,) |
-| Validity mask | (N,) |
-| Feature error | (2N, 1) |
-| Interaction matrix | (2N, 6) |
-| Interaction matrix pseudoinverse | (6, 2N) |
-| Raw camera velocity | (6, 1) |
-| Smoothed camera velocity | (6, 1) |
+In code order for one step. M <= 24 selected matches; M' <= M after the
+depth filter.
 
-N is the number of surviving feature correspondences at
-the applicable processing stage.
+| Stage | Quantity | Shape, dtype, device |
+|---|---|---|
+| Preprocess | Model input | (1, 3, 308, 308) float32, model device |
+| Extract | Block-11 patch tokens | (1, 484, 384) |
+| Bin | Binned descriptors (beta = 1) | (1, 484, 3456) |
+| Match | Similarity matrix | (484, 484) |
+| Match | Forward / reverse / round-trip indices | (484,) each |
+| Match | Cyclical distance D | (484,) |
+| Match | Selected desired / current indices, scores | (M,) each |
+| patch2grid | Patch rows, columns | (M,) each |
+| grid2pixel | Centers in the 308 x 308 image | (M, 2) |
+| resized2original | Native pixels, 640 x 480 | (M, 2) float32, moved to CPU |
+| Depth | Current depths, meters (0 = invalid) | (M,) float32, CPU |
+| Normalize | Desired / current normalized points | (M, 2) float64, CPU |
+| Depth filter | Valid mask | (M,) bool |
+| Depth filter | Valid points, depths | (M', 2), (M',) float64 |
+| Error | e | (2M', 1) float64 |
+| Interaction matrix | L | (2M', 6) float64 |
+| Controller | L^+ | (6, 2M') |
+| Controller | v_c | (6, 1) float64 |
+| Limit | v_c^lim | (6, 1) |
+| Goal check | Median patch error | scalar |
+| EMA | Command | (6, 1) float64, CPU |
 
 ---
 
-## 22. Mathematical Pipeline Summary
+## 24. Pipeline Summary
 
-### Feature Extraction
+One call to `IBVSPipeline.step`, in code order.
 
-$$
-F_d=\Phi(I_d)
-$$
+Freshness: if the frame number is not newer than the last one, output zero
+(stale frame) and stop here.
 
-$$
-F_c=\Phi(I_c)
-$$
-
-### Descriptor Normalization
+### 1. Extract and Bin
 
 $$
-\hat{F}_d=\operatorname{L2Normalize}(F_d)
+F_d=B(\Phi(I_d))\ \text{(cached)},
+\qquad
+F_c=B(\Phi(I_c)),
+\qquad
+F\in\mathbb{R}^{484\times3456}
 $$
 
-$$
-\hat{F}_c=\operatorname{L2Normalize}(F_c)
-$$
-
-### Similarity
+### 2. Match
 
 $$
-S=\hat{F}_d\hat{F}_c^T
-$$
-
-### Forward Matching
-
-$$
-j(i)=\arg\max_j S_{ij}
-$$
-
-### Reverse Matching
-
-$$
-k(j)=\arg\max_i S_{ij}
-$$
-
-### Patch Index Conversion
-
-$$
-r=\left\lfloor\frac{i}{G_w}\right\rfloor
+S=\hat F_d\hat F_c^T,
+\qquad
+j(i)=\arg\max_jS_{ij},
+\qquad
+k(j)=\arg\max_iS_{ij}
 $$
 
 $$
-c=i\bmod G_w
+\mathcal M=\{i:k(j(i))=i\},
+\qquad
+\text{random }M=\min(24,|\mathcal M|)\text{ pairs}
 $$
 
-### Patch Center
+### 3. Patch to Native Pixel
 
 $$
-u'=cp+\frac{p-1}{2}
-$$
-
-$$
-v'=rp+\frac{p-1}{2}
-$$
-
-### Inverse Resize
-
-$$
-u=(u'+0.5)\frac{W}{W'}-0.5
+r=\left\lfloor i/22\right\rfloor,\ c=i\bmod22,
+\qquad
+u'=14c+6.5,\ v'=14r+6.5
 $$
 
 $$
-v=(v'+0.5)\frac{H}{H'}-0.5
+u=(u'+0.5)\frac{640}{308}-0.5,
+\qquad
+v=(v'+0.5)\frac{480}{308}-0.5
 $$
 
-### Normalized Coordinates
+### 4. Depth (current image)
 
 $$
-x=\frac{u-c_x}{f_x}
+Z_k=\texttt{get\_distance}(\operatorname{round}(u_k),\operatorname{round}(v_k))
 $$
 
+### 5. Normalize
+
 $$
+x=\frac{u-c_x}{f_x},
+\qquad
 y=\frac{v-c_y}{f_y}
 $$
 
-### Current Feature Geometry
+### 6. Depth Filter
 
 $$
-(x_i,y_i,Z_i)
+\text{keep }k\text{ if }0.3\le Z_k\le1.0\text{ m};\quad\text{fail if fewer than 3 remain}
 $$
 
-### Spatial Feature Error
+### 7. Error and Interaction Matrix
 
 $$
-e=s-s^*
+e=s-s^*,
+\qquad
+L=L_e(s,Z)
 $$
 
-### Interaction Matrix
+### 8. Control Law (with rank 6 and kappa <= 1000 checks)
 
 $$
-\dot{s}=Lv_c
+v_c=-\lambda L^+e,
+\qquad
+\lambda=0.03
 $$
 
-### Camera Velocity
+### 9. Limit
 
 $$
-v_c=-\lambda L^+e
+v_c\leftarrow\min\left(1,\frac{0.05}{\|v\|},\frac{0.2}{\|\omega\|}\right)v_c
 $$
 
-### Smoothed Camera Velocity
+### 10. Goal Check
 
 $$
-v_t=
-\alpha v_t^{\mathrm{new}}
-+
-(1-\alpha)v_{t-1}
+\operatorname{median}_k d_k\le1.5\text{ patches for 5 frames}
+\ \Rightarrow\
+\text{converged},\ v=0,\ \text{EMA cleared}
 $$
 
-### Final Output
+### 11. EMA
 
 $$
-v_c=
-\begin{bmatrix}
-v_x\\
-v_y\\
-v_z\\
-\omega_x\\
-\omega_y\\
-\omega_z
-\end{bmatrix}
+v_t=\alpha v_c+(1-\alpha)v_{t-1},
+\qquad
+\alpha=0.8\quad(v_t=v_c\text{ on the first valid frame})
 $$
 
-The final command must pass measurement, numerical,
-velocity, and freshness validation before transmission.
+### Output
+
+$$
+v_t=\begin{bmatrix}v_x&v_y&v_z&\omega_x&\omega_y&\omega_z\end{bmatrix}^T
+$$
+
+in m/s and rad/s, camera optical frame, at the optical center. Any failure
+in steps 2 to 8 gives v = 0, valid = False and resets the EMA.
 
 ---
 
-## 23. ViT-VS Paper Equation Reference
+## 25. ViT-VS Paper Equation Reference
 
-| Paper Equation | Description | Project Lab |
-|---|---|---|
-| Equation 1 | Forward feature matching | Lab 4–5 |
-| Equation 2 | Reverse feature matching | Lab 5 |
-| Equation 3 | Cyclical distance | Lab 5 |
-| Equation 4 | Initial rotation compensation | Lab 11 |
-| Equation 5 | Spatial feature error | Lab 5–6 |
-| Equation 6 | IBVS control law | Lab 9 |
-| Equation 7 | Per-feature interaction matrix | Lab 8 |
-| Equation 8 | Complete interaction matrix | Lab 8 |
-| Equation 9 | Exponential moving average | Lab 10 |
-
----
-
-## 24. Mathematical Validation Checklist
-
-### Feature Geometry
-
-- [ ] Verify flattened patch indexing.
-- [ ] Verify patch-center coordinates.
-- [ ] Verify rectangular image dimensions.
-- [ ] Verify horizontal and vertical resize scaling.
-- [ ] Verify half-pixel mapping.
-- [ ] Verify native and resized normalization equivalence.
-- [ ] Verify actual camera calibration.
-- [ ] Verify lens distortion handling.
-
-### Correspondence Matching
-
-- [ ] Verify cosine similarity dimensions.
-- [ ] Verify descriptor normalization.
-- [ ] Verify forward matching axes.
-- [ ] Verify reverse matching axes.
-- [ ] Verify mutual consistency.
-- [ ] Verify cyclical distance calculation.
-- [ ] Verify correspondence ordering.
-- [ ] Verify spatial feature coverage.
-
-### Depth Association
-
-- [ ] Verify RGB-depth registration.
-- [ ] Verify depth units.
-- [ ] Verify positive axial depth.
-- [ ] Verify known-distance measurements.
-- [ ] Verify invalid depth filtering.
-- [ ] Verify shared correspondence masks.
-
-### Interaction Matrix
-
-- [ ] Verify per-feature matrix dimensions.
-- [ ] Verify matrix stacking order.
-- [ ] Verify translational signs.
-- [ ] Verify rotational signs.
-- [ ] Verify depth dependence.
-- [ ] Verify finite-difference derivatives.
-- [ ] Verify matrix rank.
-- [ ] Verify numerical conditioning.
-
-### IBVS Controller
-
-- [ ] Verify pseudoinverse dimensions.
-- [ ] Verify controller sign.
-- [ ] Verify zero error behavior.
-- [ ] Verify local error reduction.
-- [ ] Verify underactuation handling.
-- [ ] Verify velocity smoothing.
-- [ ] Verify velocity limits.
-- [ ] Verify invalid-input stop behavior.
-- [ ] Verify stale-frame rejection.
+| Paper equation | Description | Section here | Used in the code |
+|---|---|---|---|
+| Equation 1 | Forward feature matching | 6 | Yes |
+| Equation 2 | Reverse feature matching | 6 | Yes |
+| Equation 3 | Cyclical distance | 7 | Computed; only D = 0 used |
+| Equation 4 | Initial rotation compensation | 21 | Yes, digital rotations |
+| Equation 5 | Feature error | 12 | Yes |
+| Equation 6 | IBVS control law | 17 | Yes |
+| Equation 7 | Per-feature interaction matrix | 14 | Yes |
+| Equation 8 | Stacked interaction matrix | 14 | Yes |
+| Equation 9 | Exponential moving average | 20 | Yes |
 
 ---
 
-## 25. Current Learning and Verification Status
+## 26. Deviations from the Reference Implementation
 
-Labs 1–6 have been covered.
+Compared with AlessandroScherl/ViT-VS @ 9ff58d8 (list kept at the top of
+`src/vitvs_arm/pipeline.py`):
 
-The next learning stage is Lab 7: RealSense depth
-association.
-
-The following remain outstanding:
-
-- Independent half-pixel implementation.
-- Numerical resize-equivalence testing.
-- Actual RealSense intrinsic parameter retrieval.
-- Lens distortion handling.
-- RGB-depth registration.
-- Per-feature metric depth verification.
-- Paper-specific feature binning.
-- Paper-specific correspondence selection.
-- Interaction matrix implementation.
-- IBVS controller implementation.
-- Physical robot integration.
-
-Understanding an equation does not establish that its
-implementation has been numerically or physically verified.
+- Patch centers are mapped with exact half-pixel scaling (Section 10); the
+  reference uses idx * 14 + 7, rounded (about 0.5 px difference).
+- Normalized coordinates use the camera's calibrated intrinsics (Section 8);
+  the reference uses c_x = W/2, c_y = H/2.
+- Features with missing or out-of-range depth are dropped (Section 11); the
+  reference sets their depth to 100 m. The accepted range here is
+  0.3 to 1.0 m.
+- The velocity is limited by its linear and angular norms with one common
+  scale (Section 18); the reference clips each component at 1.0.
+- L must have rank 6 and condition number <= 1000 (Section 15); any failure
+  gives zero velocity and resets the EMA.
+- Converged = median matched-feature distance within 1.5 patches for 5
+  frames (Section 19); the reference judges convergence from the
+  ground-truth pose error in simulation.
+- The initial rotation is scored on digitally rotated images using all
+  mutual matches (Section 21), and a candidate needs at least 24 mutual
+  matches; the reference moves its simulated camera to each candidate and
+  uses 48 pairs.
+- A stale frame (frame number not newer than the last) gives zero velocity
+  but keeps the EMA and convergence counter (Section 20).
 
 ---
 
-## 26. References
+## 27. References
 
 ### ViT-VS
 
-Scherl et al.
-
-ViT-VS: On the Applicability of Pretrained Vision Transformer
+Scherl et al. ViT-VS: On the Applicability of Pretrained Vision Transformer
 Features for Generalizable Visual Servoing.
 
 https://arxiv.org/abs/2503.04545
 
+Reference code: https://github.com/AlessandroScherl/ViT-VS (commit 9ff58d8).
+
 ### Visual Servo Control
 
-Chaumette and Hutchinson.
-
-Visual Servo Control, Part I: Basic Approaches.
-
+Chaumette and Hutchinson. Visual Servo Control, Part I: Basic Approaches.
 IEEE Robotics and Automation Magazine, 2006.
 
 ### DINOv2
