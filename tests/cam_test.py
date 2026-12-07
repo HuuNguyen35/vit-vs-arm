@@ -1,4 +1,5 @@
 import pyrealsense2 as rs
+import numpy as np
 
 pipeline = rs.pipeline()
 config = rs.config()
