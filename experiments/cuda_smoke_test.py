@@ -1,6 +1,6 @@
 """Environment smoke test: checks imports, the GPU, and a small CUDA computation.
 
-Run from the repo root:  python scripts/cuda_smoke_test.py
+Run from the repo root:  .venv\\Scripts\\python.exe experiments\\cuda_smoke_test.py
 Exit code 0 = everything works, 1 = something failed.
 """
 import importlib

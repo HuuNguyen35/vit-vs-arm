@@ -1,73 +1,150 @@
 # vit-vs-arm
 
-Image-based visual servoing (IBVS) with DINOv2 features on a low-cost 5-DOF hobby-servo arm, reproducing the core result of ViT-VS (Scherl et al., IROS 2025): servoing with pretrained ViT features converges more reliably than classical (ORB) IBVS under lighting changes and partial occlusion.
+EE 5271 Robot Vision project: a reproduction of **ViT-VS** (Scherl et al., IROS 2025,
+[arXiv 2503.04545](https://arxiv.org/abs/2503.04545)) on a physical arm. Pretrained
+DINOv2 ViT-S/14 features are matched between a desired image and the live camera
+image, and classical image-based visual servoing (IBVS) turns the matches into a
+camera velocity that drives the camera back to the desired view.
 
-**Team:** Tin (vision pipeline), Alex (embedded and robot side)
+**Team:** Tin (vision and IBVS, this repository), Alex (robot side: 5-DOF hobby-servo
+arm driven through a PCA9685 on a Raspberry Pi 5).
 
 ## How it works
 
-1. The gripper camera streams images to the laptop (RTX 4060).
-2. The goal image is encoded once with DINOv2. Each step, the current image is encoded and patches are matched to the goal by mutual nearest neighbors.
-3. A rotation compensation step aligns the views before servoing.
-4. Matched points feed the IBVS control law, which outputs a camera velocity.
-5. The velocity is mapped to joint commands via the arm's Jacobian and sent to the servos through a PCA9685 driver on a Raspberry Pi 5.
+1. A RealSense D435i (640x480 color + depth aligned to color, 30 fps) is read by the
+   laptop (RTX 4060, CUDA).
+2. The desired image is captured once and encoded with DINOv2 (block-11 patch tokens,
+   22x22 grid at 308x308 input, 3x3 feature binning -> 3456-d per patch).
+3. Each frame, the current image is encoded the same way. Patches are matched by
+   mutual nearest neighbours (cosine similarity) and up to 24 pairs are drawn at random.
+4. Before servoing, an initial rotation estimate scores four digital rotations
+   (0, 90, 180, -90 deg) of the current image and asks the arm to roll the camera.
+5. Patch centers are mapped back to 640x480 pixels, normalized with the camera
+   intrinsics, and paired with the depth at each current point (0.3-1.0 m kept).
+6. IBVS: v = -lambda L+ e, with rank and condition checks, a norm-based velocity
+   limit and an exponential moving average (EMA).
+7. The laptop sends the camera velocity `[vx, vy, vz, wx, wy, wz]` (m/s, rad/s, camera
+   optical frame: x right, y down, z forward) to the Pi. The vision side always
+   outputs the full 6D velocity; mapping it to joint commands is Alex's side.
+
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (modules, data flow, program
+states, message format) and [docs/IBVS_MATH.md](docs/IBVS_MATH.md) (the math).
 
 ## Repository layout
 
 ```
 vit-vs-arm/
-├── src/vitvs_arm/        # All library code
-│   ├── vision/           # (Tin) calibration, DINOv2 + ORB matching,
-│   │                     #       rotation compensation, IBVS control law
-│   ├── robot/            # (Alex) kinematics, Jacobian, servo driver,
-│   │                     #        depth sensor
-│   ├── comms/            # Pi <-> laptop link (shared)
-│   └── common/           # Shared types, config loading, logging (shared)
-├── configs/              # YAML settings: camera intrinsics, servo limits, gains
-├── scripts/              # Runnable entry points (calibrate, run servoing, experiments)
-├── tests/                # Unit tests (e.g. IBVS math on synthetic points)
-├── experiments/          # Experiment configs and result summaries
-├── notebooks/            # Exploration only; nothing the pipeline depends on
-├── docs/                 # Interface spec, wiring notes, report drafts
-├── data/                 # Goal images, calibration photos (NOT tracked by git)
-└── third_party/          # Code from other authors (ViT-VS), kept separate
+├── src/vitvs_arm/
+│   ├── camera/          realsense.py (camera wrapper), depth.py (depth at feature pixels)
+│   ├── vision/          preprocessing, dinov2, matching, geometry,
+│   │                    init_rot_compensation, visualization
+│   ├── ibvs/            interaction_matrix.py, controller.py
+│   ├── comms/           serial_link.py (message format, dry-run link, serial stub)
+│   ├── pipeline.py      IBVSPipeline: desired image + frame -> camera velocity
+│   └── run.py           main program (keyboard-driven)
+├── tests/               hand-held camera tests + numeric interaction-matrix check
+├── experiments/         older exploration scripts (learning_test.py is a scratchpad)
+├── docs/                ARCHITECTURE.md, IBVS_MATH.md
+├── data/                ignored, except the sample desired.png / current.png
+├── third_party/ViT-VS   reference code submodule (pinned 9ff58d8, not initialized,
+│                        not imported; `git submodule update --init` to read it)
+└── configs/ scripts/ notebooks/   empty placeholders
 ```
 
-### Conventions
+## Setup (Windows, Python 3.11)
 
-- **Library code goes in `src/`, things you run go in `scripts/`.** Scripts stay short and call into the library.
-- **No hard-coded numbers.** Gains, servo limits, and camera intrinsics live in `configs/`.
-- **Don't import from `third_party/` directly.** Wrap it in our own module (e.g. `vision/dino_matcher.py`) so the rest of the code doesn't depend on it.
-- **Stay in your own folder where possible.** Vision work goes in `vision/`, robot work in `robot/`. Shared folders (`comms/`, `common/`) get discussed first.
-- **Never commit** large images, videos, or model weights. Share those through Google Drive.
-
-## Interfaces between our halves
-
-See `docs/interfaces.md` (to be written) for the agreed formats:
-- Vision -> Robot: 6D camera velocity (units and frame specified)
-- Robot -> Vision: depth value(s) and joint state
-- Pi <-> Laptop: image frames and joint commands
-
-## Getting started
-
-```bash
-git clone git@github.com:HuuNguyen35/vit-vs-arm.git
-cd vit-vs-arm
-python3 -m venv .venv
-source .venv/bin/activate
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\python.exe experiments\cuda_smoke_test.py
 ```
 
-Dependency files (laptop and Pi) will be added as the code takes shape.
+`requirements.txt` pulls the CUDA build of PyTorch on Windows (and the MPS build on
+macOS). The RealSense camera must be plugged in for everything except the
+interaction-matrix test. DINOv2 is downloaded by `torch.hub` on first use.
 
-## Git workflow
+## Running
 
-- `main` should always work. Don't commit unfinished work directly to it.
-- Make a branch per task, named by area: `git checkout -b vision/dino-matcher`
-- Push the branch and open a Pull Request; the other person reviews and merges.
-- Run `git pull` at the start of every work session.
-- Commit messages are short and imperative: "Add mutual nearest neighbor matching".
+Main program. `--dry-run` prints the messages instead of sending them; the serial
+link to the Pi is not implemented yet.
 
-## Reference
+```powershell
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run [--no-rotation] [--quiet] [--alpha 0.8] [--gain 0.03]
+```
+
+| Key | Action |
+|---|---|
+| `d` | capture the desired image (idle only) |
+| `s` | start: rotation estimate, rotate request, then the IBVS loop |
+| `c` | dry run: confirm the rotation was done by hand |
+| space | emergency stop: always sends STOP, back to idle |
+| `q` or closing the window | quit (sends STOP) |
+
+Each frame while servoing sends one message: `OK` (velocity to execute), `STOP` (bad
+frame: zero velocity, the loop keeps running) or `CONVERGED` (zero velocity, back to idle).
+
+Tests (no robot involved; you move the camera by hand):
+
+```powershell
+.venv\Scripts\python.exe tests\pipeline_live_test.py      # live view: matches, velocity, jitter
+.venv\Scripts\python.exe tests\interaction_matrix_test.py # numeric check, no camera needed
+.venv\Scripts\python.exe tests\cam_test.py                # camera smoke test
+```
+
+## Parameters
+
+Set in `PipelineConfig` (`src/vitvs_arm/pipeline.py`).
+
+| Parameter | Value | Note |
+|---|---|---|
+| DINOv2 | ViT-S/14, 308x308, block 11, binning beta = 1 | paper defaults |
+| Gain lambda | 0.03 | paper value, `--gain` |
+| EMA alpha | 0.8 (weight of the newest velocity) | paper value, `--alpha` |
+| Velocity limits | 0.05 m/s, 0.2 rad/s (norms) | placeholders, to tune on the arm |
+| Valid depth | 0.3-1.0 m | |
+| Matches | up to 24, at least 3 with valid depth | `seed` makes the choice repeatable |
+| Interaction matrix | rank 6, condition <= 1000 | else STOP |
+| Converged | median match offset <= 1.5 patches per axis for 5 frames | 1 patch = 29.1 x 21.8 px |
+
+## Deviations from the reference code
+
+The reference implementation (AlessandroScherl/ViT-VS @ 9ff58d8) runs in simulation.
+Differences, also listed at the top of `pipeline.py`:
+
+- Patch centers mapped with exact half-pixel scaling (ref: `idx*14+7`).
+- Normalized coordinates use the calibrated intrinsics (ref: image center).
+- Features with missing or out-of-range depth are dropped (ref: depth set to 100 m).
+- Velocity limited by linear and angular norm with one common scale (ref: per-component clip).
+- Rank and condition checks on L; any failure gives zero velocity and resets the EMA.
+- Convergence judged from the image (median match offset in patches), since there is
+  no ground-truth pose (ref: pose error in simulation).
+- Initial rotation scored on digitally rotated images with all mutual matches
+  (ref: moves the simulated camera to each candidate, 48 pairs).
+
+## Status (2026-12-07)
+
+Done and hand-tested with the camera: camera module, DINOv2 features, matching,
+rotation estimate, IBVS controller with limits and EMA, pipeline, dry-run program.
+
+Not done yet:
+- Serial link to the Pi (`SerialLink` raises `NotImplementedError`; format is a draft
+  to agree with Alex).
+- Per-frame CSV log for evaluation (convergence time, velocity stability, latency).
+- Gain, limit and goal-margin tuning on the arm. Final positioning error will come from
+  the arm's forward kinematics (pose at the desired view vs. at convergence).
+- ORB baseline (`match_orb_features` is a stub).
+
+Known limitations:
+- No outlier rejection of wrong matches.
+- Depth is read at a single pixel per feature, so a depth hole drops the feature.
+- The rotation estimate rotates the already-squashed 308x308 image, so the +-90 deg
+  candidates are scored on stretched content.
+- Frame freshness is checked by frame number only.
+
+## References
 
 - Scherl et al., ViT-VS (IROS 2025): https://arxiv.org/abs/2503.04545
-- Authors' code: https://github.com/AlessandroScherl/ViT-VS
+- Reference code: https://github.com/AlessandroScherl/ViT-VS
+- DINOv2: https://github.com/facebookresearch/dinov2
+- Chaumette and Hutchinson, Visual Servo Control Part I, IEEE RAM 2006.
