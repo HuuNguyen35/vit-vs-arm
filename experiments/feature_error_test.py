@@ -5,11 +5,11 @@ from vitvs_arm.vision.geometry import (
     pixel2normalized
 )
 
-from vitvs_arm.ibvs.controller import compute_feature_error
+from vitvs_arm.ibvs.interaction_matrix import compute_feature_error
 
 
-# Hypothetical camera configuration
-original_size = (480, 640)
+# Hypothetical camera configuration; sizes are (W, H) as resized2original expects
+original_size = (640, 480)
 resized_size = (308, 308)
 
 fx = 600.0

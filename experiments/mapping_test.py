@@ -48,9 +48,9 @@ depth_frame = MockDepthFrame()
 model_size = (308, 308)
 grid_width = model_size[1] // 14
 
-# Native image dimensions (H, W)
-desired_size = desired_image.shape[:2]
-current_size = color_image.shape[:2]
+# Native image sizes as (W, H), the order resized2original expects
+desired_size = (desired_image.shape[1], desired_image.shape[0])
+current_size = (color_image.shape[1], color_image.shape[0])
 
 
 

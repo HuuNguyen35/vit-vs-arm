@@ -1,148 +1,83 @@
+"""
+Numeric check of the IBVS interaction matrix against finite differences.
+
+This is the one test that uses synthetic data instead of camera images: the
+interaction matrix is pure geometry, so it can be checked exactly. Points are
+placed in front of the camera, the camera is moved a tiny step along each of
+the 6 velocity components, and the measured change of the normalized image
+points must equal L @ v.
+
+Run from the repo root (no camera needed):
+    .venv\\Scripts\\python.exe tests\\interaction_matrix_test.py
+"""
+
 import torch
-import sys
-from pathlib import Path
-from vitvs_arm.ibvs.controller import compute_feature_error
 
-import sys
-from pathlib import Path
+from vitvs_arm.ibvs.interaction_matrix import compute_feature_error, interaction_matrix
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+DT = 1e-7          # time step for the finite difference (s)
+TOLERANCE = 1e-5   # allowed difference between L @ v and the measured change
 
-from experiments.feature_validate_test import filter_valid_depths
 
-if torch.cuda.is_available():
-    device = "cuda"
-elif torch.backends.mps.is_available():
-    device = "mps"
-else:
-    device = "cpu"
+def project(points_3d):
+    """Camera-frame 3D points (N, 3) -> normalized image points (N, 2)."""
+    return points_3d[:, :2] / points_3d[:, 2:3]
 
-def interaction_matrix_1(
-    x: float,
-    y: float,
-    Z: float,
-    device="cpu",
-    dtype=torch.float32
-):
+
+def move_points(points_3d, v, dt):
+    """Points as seen by a camera moving with twist v = [vx vy vz wx wy wz] for dt.
+
+    A static point moves in the camera frame as P_dot = -v_lin - w x P.
     """
-    Construct an interaction matrix for one valid feature.
-
-    Inputs:
-        x, y: Normalized image coordinates
-        Z: Depth in meters
-
-    Output:
-        L_i: (2, 6)
-
-    Used as a reference implementation for testing.
-    """
-
-    L_i = torch.tensor([
-        [
-            -1 / Z,
-            0,
-            x / Z,
-            x * y,
-            -(1 + x**2),
-            y
-        ],
-        [
-            0,
-            -1 / Z,
-            y / Z,
-            1 + y**2,
-            -x * y,
-            -x
-        ]
-    ], dtype=dtype, device=device)
-
-    return L_i
-
-def interaction_matrix(current_points, depths):
-    """
-    Construct the complete IBVS interaction matrix.
-
-    Inputs:
-        current_points: (N, 2)
-        depths: (N,), depth in meters
-
-    Output:
-        L: (2N, 6)
-
-    Camera velocity column order:
-        vx, vy, vz, wx, wy, wz
-
-    Feature row order:
-        Ax, Ay, Bx, By, ...
-    """
-
-    if current_points.ndim != 2 or current_points.shape[1] != 2:
-        raise ValueError("Current points must have shape (N, 2)")
-
-    if depths.ndim != 1:
-        raise ValueError("Depths must have shape (N,)")
-
-    if current_points.shape[0] != depths.shape[0]:
-        raise ValueError("Feature and depth counts must match")
-
-    if current_points.shape[0] == 0:
-        raise ValueError("No valid feature correspondences")
-
-    if current_points.device != depths.device:
-        raise ValueError("Inputs must be on the same device")
-
-    if not (
-        current_points.is_floating_point()
-        and depths.is_floating_point()
-    ):
-        raise ValueError("Inputs must be floating-point tensors")
-
-    if current_points.dtype != depths.dtype:
-        raise ValueError("Inputs must have the same dtype")
-
-    if not torch.isfinite(current_points).all():
-        raise ValueError("Invalid normalized coordinates")
-
-    if not (torch.isfinite(depths) & (depths > 0)).all():
-        raise ValueError("Invalid feature depths")
-
-    x = current_points[:, 0]
-    y = current_points[:, 1]
-    Z = depths
-
-    zeros = torch.zeros_like(x)
+    v_lin, w = v[:3], v[3:]
+    p_dot = -v_lin - torch.linalg.cross(w.expand_as(points_3d), points_3d)
+    return points_3d + dt * p_dot
 
 
-    # Horizontal interaction matrix row
-    row_x = torch.stack((
-        -1 / Z,
-        zeros,
-        x / Z,
-        x * y,
-        -(1 + x**2),
-        y
-    ), dim=1)
+def check_against_finite_differences():
+    torch.manual_seed(0)
+    n = 6
+    xy = torch.empty(n, 2, dtype=torch.float64).uniform_(-0.3, 0.3)
+    z = torch.empty(n, 1, dtype=torch.float64).uniform_(0.4, 0.9)
+    points_3d = torch.cat([xy * z, z], dim=1)
 
-    # Vertical interaction matrix rows
-    row_y = torch.stack((
-        zeros,
-        -1 / Z,
-        y / Z,
-        1 + y**2,
-        -x * y,
-        -x
-    ), dim=1)
+    s = project(points_3d)
+    L = interaction_matrix(s, points_3d[:, 2])
+    assert L.shape == (2 * n, 6), f"L shape {tuple(L.shape)}"
 
-    # Interleave horizontal and vertical rows
-    # (N, 6) -> (N, 2, 6) -> (2N, 6)
+    names = ("vx", "vy", "vz", "wx", "wy", "wz")
+    worst = 0.0
+    for k, name in enumerate(names):
+        v = torch.zeros(6, dtype=torch.float64)
+        v[k] = 1.0
+        s_moved = project(move_points(points_3d, v, DT))
+        measured = ((s_moved - s) / DT).reshape(-1)   # interleaved [x1, y1, x2, y2, ...]
+        predicted = L[:, k]
+        error = (measured - predicted).abs().max().item()
+        worst = max(worst, error)
+        print(f"  {name}: max |L v - ds/dt| = {error:.2e}")
+        assert error < TOLERANCE, f"column {name} does not match finite differences"
 
-    combine = torch.stack((row_x, row_y), dim=1)
+    print(f"PASS finite differences (worst {worst:.2e})")
 
-    L = combine.reshape(-1, 6)
 
-    # Final numerical validation
+def check_interleaving():
+    desired = torch.tensor([[0.0, 0.0], [0.1, 0.2]], dtype=torch.float64)
+    current = torch.tensor([[0.3, 0.4], [0.5, 0.7]], dtype=torch.float64)
+    e = compute_feature_error(desired, current)
 
-    if not torch.isfinite(L).all():
-        raise ValueError("Interaction matrix is not finite")
+    expected = torch.tensor([[0.3], [0.4], [0.4], [0.5]], dtype=torch.float64)
+    assert e.shape == (4, 1)
+    assert torch.allclose(e, expected), f"error vector {e.flatten().tolist()}"
 
-    return L
+    # Row 2i of L belongs to x_i and row 2i+1 to y_i: the vx column is -1/Z on x rows only
+    depths = torch.tensor([0.5, 0.8], dtype=torch.float64)
+    L = interaction_matrix(current, depths)
+    assert torch.allclose(L[0::2, 0], -1 / depths)
+    assert torch.allclose(L[1::2, 0], torch.zeros(2, dtype=torch.float64))
+    print("PASS interleaving (error = current - desired, rows x1, y1, x2, y2)")
+
+
+if __name__ == "__main__":
+    check_against_finite_differences()
+    check_interleaving()
