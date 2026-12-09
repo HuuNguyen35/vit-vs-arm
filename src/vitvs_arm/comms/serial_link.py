@@ -24,7 +24,7 @@ or CONVERGED, ignore lines that do not parse.
 
 import json
 import time
-import serial as pyserial
+# import serial as pyserial
 from collections import deque
 
 STATUS_OK = "OK"
@@ -109,6 +109,9 @@ class DryRunLink:
         seq = self._next_seq()
         self._emit(rotate_message(seq, angle_deg))
         return seq
+
+    def send_teleop(self, joint, delta_deg):
+        print(f"[teleop] joint {joint} {delta_deg:+.1f} deg")
 
     def poll_rotate_done(self, seq):
         """Not usable in a dry run; the user confirms the rotation by hand."""

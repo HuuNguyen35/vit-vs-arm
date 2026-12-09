@@ -62,6 +62,20 @@ def stop_message(seq: int, reason: str = "") -> dict[str, Any]:
         "reason": str(reason),
     }
 
+def teleop_message(seq: int, joint: int, delta_deg: float) -> dict[str, Any]:
+    delta = float(delta_deg)
+    if not math.isfinite(delta):
+        raise ValueError("Teleop delta must be finite")
+    joint = int(joint)
+    if not 0 <= joint <= 4:
+        raise ValueError("Teleop joint must be 0-4")
+    return {
+        "type": "teleop",
+        "seq": seq,
+        "t": time.time(),
+        "joint": joint,
+        "delta_deg": delta,
+    }
 
 def rotate_message(seq: int, angle_deg: float) -> dict[str, Any]:
     angle = float(angle_deg)
@@ -127,6 +141,9 @@ class TCPLink:
         seq = self._next_seq()
         self._send_message(rotate_message(seq, angle_deg))
         return seq
+
+    def send_teleop(self, joint: int, delta_deg: float) -> None:
+        self._send_message(teleop_message(self._next_seq(), joint, delta_deg))
 
     def _receive_available(self) -> None:
         if self._closed:

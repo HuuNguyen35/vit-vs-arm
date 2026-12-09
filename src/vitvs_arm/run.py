@@ -42,8 +42,17 @@ from vitvs_arm.vision.visualization import (
 WINDOW = "ViT-VS (left: desired, right: current)"
 ROTATE_TIMEOUT_S = 30.0
 
-IDLE, WAIT_ROTATE, SERVO = "IDLE", "WAIT_ROTATE", "SERVO"
+# IDLE, WAIT_ROTATE, SERVO = "IDLE", "WAIT_ROTATE", "SERVO"
+IDLE, WAIT_ROTATE, SERVO, TELEOP = "IDLE", "WAIT_ROTATE", "SERVO", "TELEOP"
 
+# key -> (joint index, direction)
+TELEOP_KEYS = {
+    ord("1"): (0, +1), ord("w"): (0, -1),   # base
+    ord("2"): (1, +1), ord("e"): (1, -1),   # shoulder
+    ord("3"): (2, +1), ord("r"): (2, -1),   # elbow
+    ord("4"): (3, +1), ord("y"): (3, -1),   # wrist pitch
+    ord("5"): (4, +1), ord("u"): (4, -1),   # wrist roll
+}
 
 def parse_args():
     """Parse and validate command-line options (exits on invalid combinations)."""
@@ -65,8 +74,8 @@ def parse_args():
     add_tuning_args(p)
     args = p.parse_args()
 
-    if not args.dry_run and args.transport == "serial" and not args.port:
-        p.error("--port is required when using serial transport")
+    if not args.dry_run and not args.host:
+        p.error("give --host for the Pi link, or --dry-run")
     check_tuning_args(p, args)
     return args
 
@@ -101,16 +110,24 @@ class UiState:
     """Mutable state of the key-driven UI: mode, status text and rotation request."""
 
     state: str = IDLE
-    lines: list = field(default_factory=lambda: ["press 'd' to capture the desired image"])
+    lines: list = field(default_factory=lambda: ["press 'd' to capture the desired image, or 't' for teleop"])    
     lines_color: tuple = YELLOW
     desired_view: Optional[np.ndarray] = None
     rotate_seq: Optional[int] = None
     rotate_t0: float = 0.0
+    teleop_step: float = 2.0
 
     def show(self, lines, color):
         """Set the message lines and their color for the panel."""
         self.lines, self.lines_color = lines, color
 
+def teleop_lines(ui):
+    """Message-panel text for teleop mode."""
+    return [
+        f"TELEOP  step {ui.teleop_step:.1f} deg   ([ / ] to change)",
+        "+: 1 2 3 4 5   -: w e r y u  (base, shoulder, elbow, pitch, roll)",
+        "'d' capture desired image   's' start IBVS   't' exit teleop",
+    ]
 
 def render(ui, frame, r, cfg, jitter):
     """Window image: matches + velocity panel while servoing, else both images + messages."""
@@ -239,13 +256,34 @@ def main():
                         ui.state = IDLE
                         ui.show(["EMERGENCY STOP", "press 's' to restart"], RED)
 
-                elif key == ord("d") and ui.state == IDLE:
+                elif key == ord("t") and ui.state == IDLE:
+                    link.send_stop("entering teleop")
+                    ui.state = TELEOP
+                    ui.show(teleop_lines(ui), YELLOW)
+
+                elif key == ord("t") and ui.state == TELEOP:
+                    ui.state = IDLE
+                    ui.show(["teleop off", "press 'd' to capture, 's' to start"], YELLOW)
+
+                elif ui.state == TELEOP and key in TELEOP_KEYS:
+                    joint, sign = TELEOP_KEYS[key]
+                    link.send_teleop(joint, sign * ui.teleop_step)
+
+                elif ui.state == TELEOP and key in (ord("["), ord("]")):
+                    factor = 2.0 if key == ord("]") else 0.5
+                    ui.teleop_step = float(np.clip(ui.teleop_step * factor, 0.5, 10.0))
+                    ui.show(teleop_lines(ui), YELLOW)
+
+                elif key == ord("d") and ui.state in (IDLE, TELEOP):
                     pipe.set_desired(frame.color)
                     ui.desired_view = frame.color.copy()
-                    ui.show(["desired image captured", "move to the start pose, then press 's'"], YELLOW)
+                    if ui.state == TELEOP:
+                        ui.show(["desired image captured"] + teleop_lines(ui), YELLOW)
+                    else:
+                        ui.show(["desired image captured", "move to the start pose, then press 's'"], YELLOW)
                     print("Desired image captured")
 
-                elif key == ord("s") and ui.state == IDLE:
+                elif key == ord("s") and ui.state in (IDLE, TELEOP):
                     start_servo(ui, pipe, link, jitter, frame, args.no_rotation)
 
                 elif key == ord("c") and ui.state == WAIT_ROTATE and link.needs_manual_confirm:
