@@ -36,10 +36,9 @@ import time
 
 import numpy as np
 
-from vitvs_arm.robot.motor_controller import MotorController
-from vitvs_arm.robot.arm_kinematics import ArmKinematics
-from vitvs_arm.comms.serial_link_receiver import SerialReceiver
-
+from motor_controller import MotorController
+from arm_kinematics import ArmKinematics
+from serial_link_receiver import SerialReceiver
 
 # ---------------------------------------------------------
 # Configuration
