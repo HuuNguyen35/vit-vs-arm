@@ -78,6 +78,8 @@ def rotate_message(seq: int, angle_deg: float) -> dict[str, Any]:
 class TCPLink:
     """Laptop-side TCP client. One instance owns one TCP connection."""
 
+    needs_manual_confirm = False
+
     def __init__(
         self,
         host: str,
