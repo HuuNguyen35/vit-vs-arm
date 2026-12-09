@@ -40,48 +40,59 @@ class ArmKinematics:
         # Define robot using standard DH parameters
         # -----------------------------------------
 
+        # self.robot = rtb.DHRobot(
+
+        #     [
+
+        #         # Joint 0: Base rotation
+        #         rtb.RevoluteDH(
+        #             d=0,
+        #             a=0,
+        #             alpha=0
+        #         ),
+
+        #         # Joint 1: Shoulder
+        #         rtb.RevoluteDH(
+        #             d=0,
+        #             a=0,
+        #             alpha=np.pi / 2
+        #         ),
+
+        #         # Joint 2: Elbow
+        #         rtb.RevoluteDH(
+        #             d=0,
+        #             a=self.L1,
+        #             alpha=np.pi
+        #         ),
+
+        #         # Joint 3: Wrist pitch
+        #         rtb.RevoluteDH(
+        #             d=0,
+        #             a=self.L2,
+        #             alpha=0
+        #         ),
+
+        #         # Joint 4: Wrist roll
+        #         rtb.RevoluteDH(
+        #             d=0,
+        #             a=0,
+        #             alpha=0
+        #         ),
+
+        #     ],
+
+        #     name="ROT3U_5DOF"
+        # )
+
         self.robot = rtb.DHRobot(
-
-            [
-
-                # Joint 0: Base rotation
-                rtb.RevoluteDH(
-                    d=0,
-                    a=0,
-                    alpha=0
-                ),
-
-                # Joint 1: Shoulder
-                rtb.RevoluteDH(
-                    d=0,
-                    a=0,
-                    alpha=np.pi / 2
-                ),
-
-                # Joint 2: Elbow
-                rtb.RevoluteDH(
-                    d=0,
-                    a=self.L1,
-                    alpha=np.pi
-                ),
-
-                # Joint 3: Wrist pitch
-                rtb.RevoluteDH(
-                    d=0,
-                    a=self.L2,
-                    alpha=0
-                ),
-
-                # Joint 4: Wrist roll
-                rtb.RevoluteDH(
-                    d=0,
-                    a=0,
-                    alpha=0
-                ),
-
-            ],
-
-            name="ROT3U_5DOF"
+        [
+            rtb.RevoluteDH(d=0, a=0,       alpha=np.pi / 2),               # base yaw
+            rtb.RevoluteDH(d=0, a=self.L1, alpha=0),                       # shoulder pitch
+            rtb.RevoluteDH(d=0, a=self.L2, alpha=0),                       # elbow pitch
+            rtb.RevoluteDH(d=0, a=0,       alpha=np.pi / 2, offset=np.pi / 2),  # wrist pitch
+            rtb.RevoluteDH(d=0, a=0,       alpha=0),                       # wrist roll
+        ],
+            name="ROT3U_5DOF",
         )
 
         # -----------------------------------------
