@@ -3,7 +3,6 @@ import time
 import numpy as np
 
 import board
-import busio
 from adafruit_pca9685 import PCA9685
 
 
@@ -29,8 +28,8 @@ class MotorController:
         address=0x40,
         frequency=50,
         channels=None,
-        min_angle=20.0,
-        max_angle=160.0,
+        min_angle=0.0,
+        max_angle=150.0,
         min_pulse=1000,
         max_pulse=2000,
         servo_offsets=None,
@@ -40,7 +39,6 @@ class MotorController:
         self.num_joints = 5
 
         self.channels = channels if channels is not None else [0, 1, 2, 3, 4]
-
         self.min_angle = min_angle
         self.max_angle = max_angle
 
@@ -67,7 +65,7 @@ class MotorController:
         if len(self.servo_directions) != self.num_joints:
             raise ValueError("Exactly five servo directions are required.")
 
-        self.i2c = busio.I2C(board.SCL, board.SDA)
+        self.i2c = board.I2C()
 
         self.pca = PCA9685(
             self.i2c,
@@ -79,7 +77,10 @@ class MotorController:
         self.frequency = frequency
 
         # Store last commanded servo angles
-        self.current_angles = None
+        self.home_angles = np.array([140, 0, 60, 0, 0], dtype=float)
+        self.current_angles = self.joint_to_servo_angles(
+            np.deg2rad(self.home_angles)
+        )
 
         print("Motor controller initialized.")
         print(f"PCA9685 address: 0x{address:02X}")
@@ -191,14 +192,54 @@ class MotorController:
 
         return servo_angles
 
-    def move_joints(self, q_target, duration=1.0, steps=50):
-        """
-        Gradually move all servos toward a target configuration.
+    # def move_joints(self, q_target, duration=1.0, steps=50):
+    #     """
+    #     Gradually move all servos toward a target configuration.
 
-        Args:
-            q_target: Desired joint angles in radians.
-            duration: Movement duration in seconds.
-            steps: Number of intermediate commands.
+    #     Args:
+    #         q_target: Desired joint angles in radians.
+    #         duration: Movement duration in seconds.
+    #         steps: Number of intermediate commands.
+    #     """
+
+    #     q_target = np.asarray(q_target, dtype=float)
+
+    #     if q_target.shape != (self.num_joints,):
+    #         raise ValueError("Expected five target joint angles.")
+
+    #     if not np.all(np.isfinite(q_target)):
+    #         raise ValueError("Target angles must be finite.")
+
+    #     if duration < 0 or steps < 1:
+    #         raise ValueError("Invalid duration or number of steps.")
+
+    #     target_angles = self.joint_to_servo_angles(q_target)
+
+    #     start_angles = self.current_angles.copy()
+
+    #     for i in range(1, steps + 1):
+
+    #         alpha = i / steps
+
+    #         angles = (
+    #             start_angles
+    #             + alpha * (target_angles - start_angles)
+    #         )
+
+    #         for joint, angle in enumerate(angles):
+    #             self.set_servo_angle(joint, angle)
+
+    #         self.current_angles = angles.copy()
+
+    #         time.sleep(duration / steps)
+
+
+    def move_joints(self, q_target, duration=4.0):
+        """
+        Synchronized quintic trajectory for all five servos.
+
+        q_target: target joint angles in radians
+        duration: total movement time in seconds
         """
 
         q_target = np.asarray(q_target, dtype=float)
@@ -209,47 +250,62 @@ class MotorController:
         if not np.all(np.isfinite(q_target)):
             raise ValueError("Target angles must be finite.")
 
-        if duration < 0 or steps < 1:
-            raise ValueError("Invalid duration or number of steps.")
+        if duration <= 0:
+            raise ValueError("Duration must be positive.")
 
+        # Convert target joint angles to servo angles (degrees).
         target_angles = self.joint_to_servo_angles(q_target)
 
-        if self.current_angles is None:
-            start_angles = np.full(
-                self.num_joints,
-                90.0
-            )
-        else:
-            start_angles = self.current_angles.copy()
+        # Assumes the robot physically starts at home.
+        start_angles = self.current_angles.copy()
+
+        # Update at the PCA9685 frequency.
+        steps = max(2, int(round(duration * self.frequency)))
+
+        start_time = time.perf_counter()
 
         for i in range(1, steps + 1):
 
-            alpha = i / steps
+            # Normalized time from 0 to 1.
+            u = i / steps
 
-            angles = (
-                start_angles
-                + alpha * (target_angles - start_angles)
+            # Quintic smoothstep trajectory.
+            s = 10 * u**3 - 15 * u**4 + 6 * u**5
+
+            # Calculate all five joint positions.
+            angles = start_angles + s * (
+                target_angles - start_angles
             )
 
+            # Send commands to all five servos.
             for joint, angle in enumerate(angles):
                 self.set_servo_angle(joint, angle)
 
             self.current_angles = angles.copy()
 
-            time.sleep(duration / steps)
+            # Maintain consistent update timing.
+            next_time = start_time + (i / steps) * duration
+            sleep_time = next_time - time.perf_counter()
+
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
 
     def home(self, duration=1.0):
         """
-        Move all servos to 90 degrees.
+        Move all servos to their desired home positions.
 
-        Note: This assumes 90 degrees is the
-        desired mechanical home position.
+        Servo order (base to wrist):
+            Joint 0: 120 degrees
+            Joint 1: 0 degrees
+            Joint 2: 60 degrees
+            Joint 3: 0 degrees
+            Joint 4: 0 degrees
         """
 
-        home_angles = np.full(
-            self.num_joints,
-            np.pi / 2
-        )
+        home_angles_deg = [120, 0, 60, 0, 0]
+
+        home_angles = np.deg2rad(home_angles_deg)
 
         self.move_joints(
             home_angles,
@@ -289,18 +345,32 @@ if __name__ == "__main__":
         time.sleep(1)
 
         # Example desired joint configuration
-        q_deg = [90, 100, 80, 90, 90]
+        q_deg = [180, 60, 60, 50, 120]
 
         q = np.deg2rad(q_deg)
 
         # Move to desired configuration
         motor.move_joints(
             q,
-            duration=2.0,
-            steps=100
+            duration=1.0
         )
 
-        time.sleep(2)
+        time.sleep(1)
+
+        # Example desired joint configuration
+        q_deg2 = [0, 10, 120, 10, 10]
+
+        q2 = np.deg2rad(q_deg2)
+
+        # Move to desired configuration
+        motor.move_joints(
+            q2,
+            duration=1.0
+        )
+
+        time.sleep(1)
+
+        motor.home(duration=2.0)
 
     except KeyboardInterrupt:
         print("Motor control interrupted.")
