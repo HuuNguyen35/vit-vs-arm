@@ -32,6 +32,7 @@ import numpy as np
 
 from vitvs_arm.camera.realsense import RealSenseCamera
 from vitvs_arm.comms.serial_link import DryRunLink, SerialLink
+from vitvs_arm.comms.tcp_link import TCPLink
 from vitvs_arm.pipeline import IBVSPipeline, PipelineConfig
 from vitvs_arm.vision.visualization import (
     GREEN, RED, YELLOW,
@@ -52,11 +53,20 @@ def parse_args():
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--no-rotation", action="store_true", help="skip initial rotation compensation")
     p.add_argument("--quiet", action="store_true", help="dry run: print only STOP/CONVERGED/rotate")
+    p.add_argument("--host", default="tinpi.local")
+    p.add_argument("--tcp-port", type=int, default=5000)
+    p.add_argument(
+        "--transport",
+        choices=("serial", "tcp"),
+        default="serial",
+        help="Communication transport"
+    )
+
     add_tuning_args(p)
     args = p.parse_args()
 
-    if not args.dry_run and not args.port:
-        p.error("give --port for the Pi link, or --dry-run")
+    if not args.dry_run and args.transport == "serial" and not args.port:
+        p.error("--port is required when using serial transport")
     check_tuning_args(p, args)
     return args
 
@@ -165,7 +175,8 @@ def main():
         link = DryRunLink(print_velocity=not args.quiet)
     else:
         try:
-            link = SerialLink(args.port, args.baud)
+            #link = SerialLink(args.port, args.baud)
+            link = TCPLink(host=args.host,port=args.tcp_port)
         except NotImplementedError as exc:
             raise SystemExit(str(exc))
 
