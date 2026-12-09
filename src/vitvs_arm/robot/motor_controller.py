@@ -303,7 +303,7 @@ class MotorController:
             Joint 4: 0 degrees
         """
 
-        home_angles_deg = [120, 0, 60, 0, 0]
+        home_angles_deg = [120, 0, 0, 160, 0]
 
         home_angles = np.deg2rad(home_angles_deg)
 
@@ -345,7 +345,7 @@ if __name__ == "__main__":
         time.sleep(1)
 
         # Example desired joint configuration
-        q_deg = [180, 60, 60, 50, 120]
+        q_deg = [0, 10, 50, 10, 10]
 
         q = np.deg2rad(q_deg)
 
@@ -357,23 +357,10 @@ if __name__ == "__main__":
 
         time.sleep(1)
 
-        # Example desired joint configuration
-        q_deg2 = [0, 10, 120, 10, 10]
-
-        q2 = np.deg2rad(q_deg2)
-
-        # Move to desired configuration
-        motor.move_joints(
-            q2,
-            duration=1.0
-        )
-
-        time.sleep(1)
-
         motor.home(duration=2.0)
 
     except KeyboardInterrupt:
         print("Motor control interrupted.")
 
-    finally:
-        motor.close()
+    # finally:
+    #     # motor.close()

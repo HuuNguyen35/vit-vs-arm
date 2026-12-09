@@ -33,6 +33,7 @@ Safety:
 
 import argparse
 import time
+import curses
 
 import numpy as np
 
@@ -58,7 +59,7 @@ MAX_JOINT_VELOCITY = 0.5  # rad/s
 ROTATION_DURATION = 1.0
 
 CAMERA_OFFSET = 0.015
-
+TELEOP_MAX_STEP_DEG = 10.0
 
 class RobotController:
 
@@ -198,6 +199,11 @@ class RobotController:
             if not self._handle_rotation(msg):
                 return
 
+        elif msg_type == "teleop":
+
+            if not self._handle_teleop(msg):
+                return
+
         else:
             return
 
@@ -247,6 +253,50 @@ class RobotController:
         self.last_velocity_time = time.monotonic()
         self.active = True
 
+        print(
+            f"[IBVS] Received camera velocity: "
+            f"{np.round(self.velocity, 5)}"
+        )
+
+        return True
+
+    
+    def _handle_teleop(self, msg):
+        """Jog one joint by a small delta. Rejected during IBVS or rotation."""
+
+        if self.rotation is not None or self.active:
+            return False
+
+        joint = msg.get("joint")
+        if (
+            not isinstance(joint, int)
+            or isinstance(joint, bool)
+            or not 0 <= joint < NUM_JOINTS
+        ):
+            return False
+
+        try:
+            delta_deg = float(msg.get("delta_deg"))
+        except (TypeError, ValueError):
+            return False
+
+        if (
+            not np.isfinite(delta_deg)
+            or abs(delta_deg) > TELEOP_MAX_STEP_DEG
+        ):
+            return False
+
+        q_next = self.q.copy()
+        q_next[joint] += np.deg2rad(delta_deg)
+
+        # Clamp to servo limits; at a limit the joint simply won't move.
+        q_next = self._clamp_joint_positions(q_next)
+
+        self.motor.set_joint_angles(q_next)
+        self.q = q_next
+
+        print(f"[TELEOP] joint {joint} {delta_deg:+.1f} deg -> "
+                f"{np.round(np.rad2deg(self.q), 1)}")
         return True
 
     # -----------------------------------------------------
@@ -257,7 +307,8 @@ class RobotController:
         """
         Start a nonblocking camera rotation trajectory.
 
-        The actual movement is performed by update_rotation()
+        The actual movement is perfo
+        rmed by update_rotation()
         inside the main control loop.
         """
 
@@ -502,6 +553,10 @@ class RobotController:
             self.velocity
         )
 
+        print(
+            f"[ROBOT] qdot (rad/s): {np.round(qdot, 5)}"
+        )
+
         q_next = self.q + qdot * dt
 
         # Enforce servo limits.
@@ -580,14 +635,159 @@ class RobotController:
         print("Robot controller stopped.")
 
 
+
+
+def run_teleop(step_deg=2.0):
+    """
+    Standalone keyboard teleoperation for the ROT3U arm.
+
+    Each keypress jogs one joint by step_deg.
+    PWM stays active when teleop exits.
+    """
+
+    print("\nInitializing teleoperation...")
+
+    motor = MotorController()
+
+    print("Moving to home position...")
+    motor.home(duration=2.0)
+
+    offsets = np.asarray(motor.servo_offsets, dtype=float)
+    directions = np.asarray(motor.servo_directions, dtype=float)
+
+    if np.any(np.abs(directions) < 1e-9):
+        raise ValueError("Servo directions cannot be zero.")
+
+    # Recover joint coordinates from the commanded servo angles.
+    q = np.deg2rad(
+        (motor.current_angles - offsets) / directions
+    )
+
+    joint_names = [
+        "Base",
+        "Shoulder",
+        "Elbow",
+        "Wrist Pitch",
+        "Wrist Roll"
+    ]
+
+    # Positive and negative jog keys.
+    key_map = {
+        ord("1"): (0, 1),
+        ord("q"): (0, -1),
+
+        ord("2"): (1, 1),
+        ord("w"): (1, -1),
+
+        ord("3"): (2, 1),
+        ord("e"): (2, -1),
+
+        ord("4"): (3, 1),
+        ord("r"): (3, -1),
+
+        ord("5"): (4, 1),
+        ord("t"): (4, -1),
+    }
+
+    def terminal(stdscr):
+        nonlocal q
+
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        stdscr.timeout(50)
+
+        while True:
+            stdscr.erase()
+
+            stdscr.addstr(0, 0, "ROT3U ARM TELEOPERATION")
+            stdscr.addstr(1, 0, "=" * 35)
+
+            stdscr.addstr(3, 0, "JOINT CONTROLS")
+            stdscr.addstr(4, 0, "  1 / q : Base       + / -")
+            stdscr.addstr(5, 0, "  2 / w : Shoulder   + / -")
+            stdscr.addstr(6, 0, "  3 / e : Elbow      + / -")
+            stdscr.addstr(7, 0, "  4 / r : Wrist Pitch + / -")
+            stdscr.addstr(8, 0, "  5 / t : Wrist Roll  + / -")
+
+            stdscr.addstr(10, 0, f"Jog increment: {step_deg:.1f} degrees")
+            stdscr.addstr(12, 0, "CURRENT JOINT POSITIONS")
+
+            for i, name in enumerate(joint_names):
+                angle = np.rad2deg(q[i])
+                stdscr.addstr(
+                    13 + i,
+                    0,
+                    f"{name:<15}: {angle:7.2f} deg"
+                )
+
+            stdscr.addstr(19, 0, "SPACE: Hold current position")
+            stdscr.addstr(20, 0, "ESC: Exit teleoperation")
+            stdscr.addstr(22, 0, "PWM remains active after exiting.")
+
+            stdscr.refresh()
+
+            key = stdscr.getch()
+
+            if key == -1:
+                continue
+
+            # Exit without disabling PWM.
+            if key == 27:
+                break
+
+            if key == ord(" "):
+                continue
+
+            if key not in key_map:
+                continue
+
+            joint, direction = key_map[key]
+
+            # Jog the selected joint.
+            q_next = q.copy()
+
+            q_next[joint] += (
+                direction * np.deg2rad(step_deg)
+            )
+
+            # Convert to calibrated servo angles.
+            servo_angles = motor.joint_to_servo_angles(q_next)
+
+            # Recover the actual achievable joint coordinates
+            # after applying servo limits.
+            q_next = np.deg2rad(
+                (servo_angles - offsets) / directions
+            )
+
+            # Command all joints. Unchanged joints retain
+            # their previous commanded positions.
+            motor.set_joint_angles(q_next)
+
+            q = q_next
+
+    try:
+        curses.wrapper(terminal)
+
+    finally:
+        # Intentionally leave PWM enabled.
+        # Do NOT call motor.close() or motor.disable_all().
+        print("\nTeleoperation ended.")
+        print("Servos are still receiving PWM commands.")
+        print(
+            "Final commanded joint angles (deg):",
+            np.round(np.rad2deg(q), 2)
+        )
+
 # ---------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------
 
+
 def main():
 
     parser = argparse.ArgumentParser(
-        description="ROT3U Raspberry Pi TCP robot controller"
+        description="ROT3U Raspberry Pi robot controller"
     )
 
     parser.add_argument(
@@ -603,12 +803,31 @@ def main():
         help="TCP server port"
     )
 
+    parser.add_argument(
+        "--teleop",
+        action="store_true",
+        help="Start keyboard teleoperation instead of TCP control"
+    )
+
+    parser.add_argument(
+        "--step",
+        type=float,
+        default=2.0,
+        help="Teleoperation jog increment in degrees"
+    )
+
     args = parser.parse_args()
+
+    if args.step <= 0:
+        parser.error("--step must be positive")
+
+    if args.teleop:
+        run_teleop(step_deg=args.step)
+        return
 
     robot = None
 
     try:
-
         robot = RobotController(
             host=args.host,
             tcp_port=args.tcp_port
@@ -617,7 +836,6 @@ def main():
         robot.run()
 
     except Exception as exc:
-
         print(f"\n[FATAL ERROR] {exc}")
 
         if robot is not None:
