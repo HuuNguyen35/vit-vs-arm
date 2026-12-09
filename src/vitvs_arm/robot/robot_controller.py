@@ -39,6 +39,7 @@ import numpy as np
 from motor_controller import MotorController
 from arm_kinematics import ArmKinematics
 from serial_link_receiver import SerialReceiver
+from tcp_server import TCPServer
 
 # ---------------------------------------------------------
 # Configuration
@@ -61,7 +62,8 @@ CAMERA_OFFSET = 0.015
 
 class RobotController:
 
-    def __init__(self, port="/dev/ttyACM0", baud=115200):
+    # def __init__(self, port="/dev/ttyACM0", baud=115200):
+    def __init__(self, host="0.0.0.0", tcp_port=5000):
 
         print("\nInitializing robot controller...")
 
@@ -85,9 +87,15 @@ class RobotController:
             camera_offset=CAMERA_OFFSET
         )
 
-        self.receiver = SerialReceiver(
-            port=port,
-            baud=baud
+        # Uncomment which reciever type used for the pi
+        # self.receiver = SerialReceiver(
+        #     port=port,
+        #     baud=baud
+        # )
+
+        self.receiver = TCPServer(
+            host=host,
+            port=tcp_port
         )
 
         # -------------------------------------------------
@@ -109,7 +117,8 @@ class RobotController:
 
         print("Robot initialized.")
         print(f"Commanded joint angles (deg): {np.rad2deg(self.q)}")
-        print(f"Serial port: {port}")
+        # print(f"Serial port: {port}")
+        print(f"TCP server: {host}:{tcp_port}")
         print(f"Control frequency: {LOOP_HZ:.0f} Hz")
         print("Waiting for laptop commands...\n")
 
@@ -578,20 +587,20 @@ class RobotController:
 def main():
 
     parser = argparse.ArgumentParser(
-        description="ROT3U Raspberry Pi robot controller"
+        description="ROT3U Raspberry Pi TCP robot controller"
     )
 
     parser.add_argument(
-        "--port",
-        default="/dev/ttyACM0",
-        help="USB serial port"
+        "--host",
+        default="0.0.0.0",
+        help="TCP server bind address"
     )
 
     parser.add_argument(
-        "--baud",
+        "--tcp-port",
         type=int,
-        default=115200,
-        help="Serial baud rate"
+        default=5000,
+        help="TCP server port"
     )
 
     args = parser.parse_args()
@@ -601,8 +610,8 @@ def main():
     try:
 
         robot = RobotController(
-            port=args.port,
-            baud=args.baud
+            host=args.host,
+            tcp_port=args.tcp_port
         )
 
         robot.run()
