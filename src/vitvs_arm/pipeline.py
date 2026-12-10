@@ -76,6 +76,10 @@ class PipelineConfig:
     # Seed for the random choice of matches; None = different every run
     seed: Optional[int] = None
 
+    # Zero the outgoing command when both smoothed speeds are within these limits.
+    linear_deadband: float = 0.0   # m/s
+    angular_deadband: float = 0.0  # rad/s
+
     @property
     def grid_w(self):
         return self.input_size // self.patch_size
@@ -90,7 +94,7 @@ class PipelineConfig:
 class StepResult:
     """Outcome and diagnostics of one pipeline step."""
 
-    v: torch.Tensor                       # (6, 1) command after EMA; zero if not valid or converged
+    v: torch.Tensor                       # (6, 1) command after EMA and deadband
     valid: bool
     reason: str = ""
     converged: bool = False               # at goal: v = 0, stop servoing
@@ -277,7 +281,7 @@ class IBVSPipeline:
         Bad data does not raise: the result has valid=False, zero velocity and a reason.
 
         Returns:
-            StepResult with the EMA-smoothed command in `v`.
+            StepResult with the command after smoothing and deadband in `v`.
 
         Raises:
             RuntimeError: If set_desired() has not been called.
@@ -322,7 +326,7 @@ class IBVSPipeline:
         return result
 
     def _apply_goal_and_ema(self, v, result, image_wh):
-        """Update the goal counter, then set result.v to zero (converged) or the EMA output."""
+        """Check convergence, then smooth and apply the deadband to the outgoing velocity."""
         cfg = self.config
 
         # Goal check: median matched-feature distance within the margin
@@ -345,8 +349,15 @@ class IBVSPipeline:
         else:
             v_smooth = velocity_stabilization(v, self._v_prev, cfg.alpha)
 
+        # Keep the smoothed value as EMA history even when the outgoing command is zero.
         self._v_prev = v_smooth
         result.v = v_smooth
+        if (
+            (cfg.linear_deadband > 0 or cfg.angular_deadband > 0)
+            and torch.linalg.vector_norm(v_smooth[:3]).item() <= cfg.linear_deadband
+            and torch.linalg.vector_norm(v_smooth[3:]).item() <= cfg.angular_deadband
+        ):
+            result.v = torch.zeros_like(v_smooth)
 
     def reset(self):
         """Clear EMA and goal state (after a stop, a new desired image, or before a run)."""

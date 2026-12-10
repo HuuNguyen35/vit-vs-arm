@@ -6,6 +6,10 @@ Main ViT-VS program: RealSense camera -> DINOv2 + IBVS pipeline -> velocity link
     options: --no-rotation  --quiet  --baud 115200  --alpha 0.8  --gain 0.03
              --goal-patches 1.5  --goal-frames 5   convergence margin (patches) and
                                                    consecutive measurements needed
+    velocity deadband (applied after EMA smoothing):
+             --linear-deadband 0    linear speed threshold in m/s
+             --angular-deadband 0   angular speed threshold in rad/s
+             Both thresholds default to zero, which disables the deadband.
     stop-and-settle mode (--settle; see `--help` for units):
              --move-time 0.5       s each velocity is held before STOP
              --step-fraction 0.3   error fraction removed per cycle; gain = fraction / move-time
@@ -40,6 +44,7 @@ Every exit path (q, window closed, Ctrl+C, error) sends a STOP message first.
 """
 
 import argparse
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -166,26 +171,41 @@ def pipeline_config(args):
     return PipelineConfig(
         alpha=args.alpha,
         gain=gain,
+        linear_deadband=args.linear_deadband,
+        angular_deadband=args.angular_deadband,
         goal_patches=args.goal_patches,
         goal_frames=args.goal_frames,
     )
 
 
 def add_tuning_args(p):
-    """--alpha / --gain, shared with tests/pipeline_live_test.py."""
+    """Velocity tuning options shared with tests/pipeline_live_test.py."""
     defaults = PipelineConfig()
     p.add_argument("--alpha", type=float, default=defaults.alpha,
                    help=f"EMA weight of the newest velocity, 0 < alpha <= 1 (default {defaults.alpha}, paper value)")
     p.add_argument("--gain", type=float, default=defaults.gain,
                    help=f"IBVS gain lambda > 0 (default {defaults.gain})")
+    # The pipeline sends a zero command when both smoothed speeds are at or
+    # below their thresholds. Servoing continues and the EMA keeps its history.
+    p.add_argument("--linear-deadband", type=float, default=defaults.linear_deadband,
+                   help=f"smoothed linear speed threshold in m/s (default {defaults.linear_deadband})")
+    p.add_argument("--angular-deadband", type=float, default=defaults.angular_deadband,
+                   help=f"smoothed angular speed threshold in rad/s (default {defaults.angular_deadband}); "
+                        "zero the command when both speeds are at or below their thresholds")
 
 
 def check_tuning_args(p, args):
-    """Reject out-of-range --alpha or --gain via p.error."""
+    """Reject invalid velocity tuning values via p.error."""
     if not 0 < args.alpha <= 1:
         p.error("--alpha must be in (0, 1]")
     if not args.gain > 0:
         p.error("--gain must be > 0")
+    for flag, value in (
+        ("--linear-deadband", args.linear_deadband),
+        ("--angular-deadband", args.angular_deadband),
+    ):
+        if not math.isfinite(value) or value < 0:
+            p.error(f"{flag} must be a finite number >= 0")
 
 
 def rotation_instruction(angle_deg):
