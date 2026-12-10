@@ -70,7 +70,18 @@ Main program. `--dry-run` prints the messages instead of sending them; the seria
 link to the Pi is not implemented yet.
 
 ```powershell
-.venv\Scripts\python.exe -m vitvs_arm.run --dry-run [--no-rotation] [--quiet] [--alpha 0.8] [--gain 0.03]
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run [--no-rotation] [--quiet] [--alpha 0.8] [--gain 0.03] [--goal-patches 1.5] [--goal-frames 5]
+```
+
+Stop-and-settle mode (`--settle`) measures only while the arm is still. Each cycle
+takes one image, holds its velocity for `--move-time` s, sends STOP, then waits until
+consecutive frames stop changing (`--settle-min`, `--still-thresh`, `--still-frames`,
+`--settle-timeout`). The gain becomes `--step-fraction / --move-time`, and
+`--goal-frames` counts cycles. The panel shows the live frame difference for tuning
+the threshold. It needs a static scene; see `--help` for all units and defaults.
+
+```powershell
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run --settle [--move-time 0.5] [--step-fraction 0.3] [--still-thresh 2.0]
 ```
 
 | Key | Action |

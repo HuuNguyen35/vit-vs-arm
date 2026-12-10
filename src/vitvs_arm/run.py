@@ -4,6 +4,15 @@ Main ViT-VS program: RealSense camera -> DINOv2 + IBVS pipeline -> velocity link
     .venv\\Scripts\\python.exe -m vitvs_arm.run --dry-run       # no Pi: prints messages
     .venv\\Scripts\\python.exe -m vitvs_arm.run --port COM5     # Pi link (not implemented yet)
     options: --no-rotation  --quiet  --baud 115200  --alpha 0.8  --gain 0.03
+             --goal-patches 1.5  --goal-frames 5   convergence margin (patches) and
+                                                   consecutive measurements needed
+    stop-and-settle mode (--settle; see `--help` for units):
+             --move-time 0.5       s each velocity is held before STOP
+             --step-fraction 0.3   error fraction removed per cycle; gain = fraction / move-time
+             --settle-min 1.0      s to wait after STOP before checking stillness
+             --still-thresh 2.0    mean abs grayscale frame difference (0-255) counted as still
+             --still-frames 3      consecutive still frames before the next measurement
+             --settle-timeout 5.0  s after STOP; not still by then -> STOP, back to idle
 
 Flow:
     1. 'd'  capture the desired image (idle only)
@@ -16,6 +25,14 @@ Flow:
          STOP       bad frame (no matches/depth, ill-conditioned): zero velocity,
                     loop keeps running and resumes when data is valid again
          CONVERGED  at goal: zero velocity, back to idle
+       with --settle, each cycle instead measures only on a still arm, so the
+       camera's jerk and ringing never enter the feature error:
+         SERVO   one frame -> velocity (an invalid frame sends STOP and retries)
+         MOVE    the same velocity resent every frame for --move-time
+                 (keeps the Pi's 0.3 s watchdog fed), then STOP
+         SETTLE  wait --settle-min, then --still-frames frames below
+                 --still-thresh -> SERVO; not still by --settle-timeout -> idle
+       --goal-frames then counts cycles; EMA (--alpha) is kept across cycles.
     keys: space = emergency stop (always sends STOP, back to idle),
           q or closing the window = quit
 
@@ -44,6 +61,8 @@ ROTATE_TIMEOUT_S = 30.0
 
 # IDLE, WAIT_ROTATE, SERVO = "IDLE", "WAIT_ROTATE", "SERVO"
 IDLE, WAIT_ROTATE, SERVO, TELEOP = "IDLE", "WAIT_ROTATE", "SERVO", "TELEOP"
+# Only reached with --settle: hold the last velocity, then wait for the arm to stop moving
+MOVE, SETTLE = "MOVE", "SETTLE"
 
 # key -> (joint index, direction)
 TELEOP_KEYS = {
@@ -72,12 +91,84 @@ def parse_args():
     )
 
     add_tuning_args(p)
+    add_goal_args(p)
+    add_settle_args(p)
     args = p.parse_args()
 
     if not args.dry_run and not args.host:
         p.error("give --host for the Pi link, or --dry-run")
     check_tuning_args(p, args)
+    check_goal_args(p, args)
+    check_settle_args(p, args)
     return args
+
+
+def add_goal_args(p):
+    """--goal-patches / --goal-frames: convergence margin, used by both modes."""
+    defaults = PipelineConfig()
+    p.add_argument("--goal-patches", type=float, default=defaults.goal_patches,
+                   help="converged when the median matched-feature offset is within this many "
+                        f"patches (1 patch ~ 29 x 22 px at 640x480; default {defaults.goal_patches})")
+    p.add_argument("--goal-frames", type=int, default=defaults.goal_frames,
+                   help="consecutive measurements within --goal-patches needed to converge; "
+                        f"with --settle this counts cycles (default {defaults.goal_frames})")
+
+
+def check_goal_args(p, args):
+    """Reject non-positive --goal-patches or --goal-frames via p.error."""
+    if not args.goal_patches > 0:
+        p.error("--goal-patches must be > 0")
+    if args.goal_frames < 1:
+        p.error("--goal-frames must be >= 1")
+
+
+def add_settle_args(p):
+    """Stop-and-settle mode: measure on a still arm, hold v for --move-time, STOP, wait until still."""
+    g = p.add_argument_group("stop-and-settle mode (--settle)")
+    g.add_argument("--settle", action="store_true",
+                   help="measure only when the arm is still: one image -> hold its velocity for "
+                        "--move-time -> STOP -> wait until the image is still -> next image")
+    g.add_argument("--move-time", type=float, default=0.5,
+                   help="seconds each velocity is held before STOP (default 0.5)")
+    g.add_argument("--step-fraction", type=float, default=0.3,
+                   help="fraction of the feature error to remove per cycle, 0-1; replaces --gain "
+                        "with step_fraction / move_time (velocity limits still clip; default 0.3)")
+    g.add_argument("--settle-min", type=float, default=1.0,
+                   help="seconds to wait after STOP before checking stillness (default 1.0)")
+    g.add_argument("--still-thresh", type=float, default=2.0,
+                   help="still when the mean absolute grayscale difference between consecutive "
+                        "frames is below this, 0-255 (default 2.0)")
+    g.add_argument("--still-frames", type=int, default=3,
+                   help="consecutive still frames needed before the next measurement (default 3)")
+    g.add_argument("--settle-timeout", type=float, default=5.0,
+                   help="seconds after STOP; if not still by then, STOP and return to idle (default 5.0)")
+
+
+def check_settle_args(p, args):
+    """Reject out-of-range stop-and-settle options via p.error."""
+    if not args.move_time > 0:
+        p.error("--move-time must be > 0")
+    if not 0 < args.step_fraction <= 1:
+        p.error("--step-fraction must be in (0, 1]")
+    if args.settle_min < 0:
+        p.error("--settle-min must be >= 0")
+    if not args.still_thresh > 0:
+        p.error("--still-thresh must be > 0")
+    if args.still_frames < 1:
+        p.error("--still-frames must be >= 1")
+    if not args.settle_timeout > args.settle_min:
+        p.error("--settle-timeout must be greater than --settle-min")
+
+
+def pipeline_config(args):
+    """PipelineConfig from the CLI; with --settle the gain is step_fraction / move_time."""
+    gain = args.step_fraction / args.move_time if args.settle else args.gain
+    return PipelineConfig(
+        alpha=args.alpha,
+        gain=gain,
+        goal_patches=args.goal_patches,
+        goal_frames=args.goal_frames,
+    )
 
 
 def add_tuning_args(p):
@@ -117,9 +208,33 @@ class UiState:
     rotate_t0: float = 0.0
     teleop_step: float = 2.0
 
+    # Stop-and-settle mode
+    move_result: Optional[object] = None   # StepResult whose velocity is held during MOVE
+    move_t0: float = 0.0
+    settle_t0: float = 0.0
+    prev_gray: Optional[np.ndarray] = None
+    still_count: int = 0
+    frame_diff: float = float("nan")       # latest mean abs grayscale difference, 0-255
+    cycle: int = 0                         # measurements in this run, shown on the panel
+    last_patch_error: float = float("nan")
+
     def show(self, lines, color):
         """Set the message lines and their color for the panel."""
         self.lines, self.lines_color = lines, color
+
+    def start_move(self, r):
+        """Hold r's velocity from now on (MOVE state)."""
+        self.move_result, self.move_t0 = r, time.monotonic()
+        self.cycle += 1
+        self.last_patch_error = r.patch_error
+        self.state = MOVE
+
+    def start_settle(self):
+        """Begin waiting for a still image (SETTLE state)."""
+        self.move_result = None
+        self.settle_t0 = time.monotonic()
+        self.prev_gray, self.still_count, self.frame_diff = None, 0, float("nan")
+        self.state = SETTLE
 
 def teleop_lines(ui):
     """Message-panel text for teleop mode."""
@@ -128,6 +243,59 @@ def teleop_lines(ui):
         "+: 1 2 3 4 5   -: w e r y u  (base, shoulder, elbow, pitch, roll)",
         "'d' capture desired image   's' start IBVS   't' exit teleop",
     ]
+
+def mean_frame_difference(prev_gray, gray):
+    """Mean absolute difference of two grayscale images, 0-255 (NaN without a previous frame)."""
+    if prev_gray is None:
+        return float("nan")
+    return float(cv2.absdiff(prev_gray, gray).mean())
+
+
+def update_settle(ui, frame, args):
+    """One SETTLE iteration: returns "still", "timeout" or "waiting".
+
+    Frames during the first --settle-min seconds never count as still, so the
+    check cannot pass before the arm has had time to start ringing.
+    """
+    gray = cv2.cvtColor(frame.color, cv2.COLOR_BGR2GRAY)
+    ui.frame_diff = mean_frame_difference(ui.prev_gray, gray)
+    ui.prev_gray = gray
+
+    elapsed = time.monotonic() - ui.settle_t0
+    if elapsed >= args.settle_min and ui.frame_diff < args.still_thresh:
+        ui.still_count += 1
+    else:
+        ui.still_count = 0   # NaN (first frame) also lands here
+
+    if ui.still_count >= args.still_frames:
+        return "still"
+    if elapsed > args.settle_timeout:
+        return "timeout"
+    return "waiting"
+
+
+def settle_lines(ui, args, cfg):
+    """Live message-panel text for the MOVE and SETTLE states."""
+    now = time.monotonic()
+    last = (f"cycle {ui.cycle}   last error {ui.last_patch_error:.2f} patches "
+            f"(goal <= {cfg.goal_patches})")
+    if ui.state == MOVE:
+        left = max(0.0, args.move_time - (now - ui.move_t0))
+        v = ui.move_result.v.flatten().tolist()
+        return [
+            f"MOVE  {left:.2f} s left",
+            last,
+            "v " + " ".join(f"{x:+.4f}" for x in v),
+        ]
+    elapsed = now - ui.settle_t0
+    phase = "min wait" if elapsed < args.settle_min else "checking"
+    return [
+        f"SETTLE  {elapsed:.1f} / {args.settle_timeout:.1f} s  ({phase})",
+        f"frame diff {ui.frame_diff:.2f}  (still < {args.still_thresh})   "
+        f"still {ui.still_count}/{args.still_frames}",
+        last,
+    ]
+
 
 def render(ui, frame, r, cfg, jitter):
     """Window image: matches + velocity panel while servoing, else both images + messages."""
@@ -146,6 +314,7 @@ def start_servo(ui, pipe, link, jitter, frame, no_rotation):
 
     pipe.start_run()
     jitter.reset()
+    ui.cycle = 0
 
     if no_rotation:
         ui.state = SERVO
@@ -197,13 +366,15 @@ def main():
         except NotImplementedError as exc:
             raise SystemExit(str(exc))
 
-    cfg = PipelineConfig(alpha=args.alpha, gain=args.gain)
+    cfg = pipeline_config(args)
     jitter = JitterMeter()
 
     try:
         with RealSenseCamera() as cam:
             pipe = IBVSPipeline(cfg, cam.get_intrinsics())
-            print(f"Device: {pipe.device}   alpha {cfg.alpha}   gain {cfg.gain}")
+            mode = "stop-and-settle" if args.settle else "continuous"
+            print(f"Device: {pipe.device}   mode {mode}   alpha {cfg.alpha}   gain {cfg.gain:.3g}   "
+                  f"goal {cfg.goal_patches} patches x {cfg.goal_frames}")
 
             ui = UiState()
 
@@ -230,6 +401,34 @@ def main():
                         ui.state = IDLE
                         ui.show(["CONVERGED", "press 's' to start again, 'd' for a new desired image"], GREEN)
                         print("CONVERGED")
+                    elif args.settle and r.valid:
+                        # Velocity was just sent; keep resending it during MOVE.
+                        # Invalid frames stay in SERVO (STOP sent) and retry, as in continuous mode.
+                        ui.start_move(r)
+
+                elif ui.state == MOVE:
+                    if time.monotonic() - ui.move_t0 >= args.move_time:
+                        link.send_stop("settle")
+                        ui.start_settle()
+                    else:
+                        # Resend every loop so the Pi's 0.3 s velocity watchdog stays fed
+                        link.send_velocity(ui.move_result)
+
+                elif ui.state == SETTLE:
+                    outcome = update_settle(ui, frame, args)
+                    if outcome == "still":
+                        # Next loop iteration reads a new frame of the still arm
+                        ui.state = SERVO
+                    elif outcome == "timeout":
+                        link.send_stop("did not settle")
+                        ui.state = IDLE
+                        ui.show([f"did not settle within {args.settle_timeout:.1f} s "
+                                 f"(last diff {ui.frame_diff:.2f}, threshold {args.still_thresh})",
+                                 "press 's' to restart"], RED)
+                        print("Did not settle")
+
+                if ui.state in (MOVE, SETTLE):
+                    ui.show(settle_lines(ui, args, cfg), YELLOW)
 
                 cv2.imshow(WINDOW, render(ui, frame, r, cfg, jitter))
                 key = cv2.waitKey(1) & 0xFF
