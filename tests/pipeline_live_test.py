@@ -46,7 +46,12 @@ def main():
     args = parser.parse_args()
     check_tuning_args(parser, args)
 
-    cfg = PipelineConfig(alpha=args.alpha, gain=args.gain)
+    cfg = PipelineConfig(
+        alpha=args.alpha,
+        gain=args.gain,
+        linear_deadband=args.linear_deadband,
+        angular_deadband=args.angular_deadband,
+    )
     jitter = JitterMeter()
 
     try:
