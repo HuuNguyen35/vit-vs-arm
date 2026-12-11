@@ -56,6 +56,33 @@ class RGBDFrame:
         return 0.5 * (self.rgb_timestamp + self.depth_timestamp)
 
 
+class GazeboDepthFrame:
+    """RealSense-compatible interface for a Gazebo depth image."""
+
+    def __init__(self, depth):
+        self._depth = depth
+
+    def get_width(self):
+        return self._depth.shape[1]
+
+    def get_height(self):
+        return self._depth.shape[0]
+
+    def get_distance(self, u, v):
+        if not (0 <= u < self.get_width()):
+            return 0.0
+
+        if not (0 <= v < self.get_height()):
+            return 0.0
+
+        value = float(self._depth[v, u])
+
+        if not np.isfinite(value) or value <= 0:
+            return 0.0
+
+        return value
+
+
 class GazeboRGBDCamera:
     """Receive and decode synchronized Gazebo RGB-D frames."""
 
@@ -276,8 +303,12 @@ class GazeboRGBDCamera:
                         if difference > self.max_timestamp_difference:
                             break
 
-                        if timestamps == self.last_pair_timestamps:
-                            continue
+                        if self.last_pair_timestamps is not None:
+                            if (
+                                rgb[0] <= self.last_pair_timestamps[0]
+                                or depth[0] <= self.last_pair_timestamps[1]
+                            ):
+                                continue
 
                         self.last_pair_timestamps = timestamps
 
