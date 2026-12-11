@@ -1,35 +1,9 @@
 
-"""
-Main Raspberry Pi robot controller.
+"""Drive the five-joint arm from TCP camera commands or local teleoperation.
 
-Laptop:
-    RealSense -> DINOv2 -> IBVS -> USB Serial
-
-Raspberry Pi:
-    SerialReceiver -> RobotController
-                   -> ArmKinematics
-                   -> MotorController
-                   -> PCA9685 -> MG996R servos
-
-Run:
-    python -m vitvs_arm.robot.robot_controller --port /dev/ttyACM0
-
-Protocol:
-    Laptop -> Pi:
-        vel      Camera velocity command
-        rotate   Camera rotation request
-
-    Pi -> Laptop:
-        rotate_done
-
-Safety:
-    - Reject malformed messages.
-    - Ignore duplicate/out-of-order sequence numbers.
-    - Stop motion if no valid velocity message arrives within timeout.
-    - STOP and CONVERGED hold the current commanded pose.
-    - Rotation is nonblocking and can be interrupted by STOP.
-    - Joint velocity and servo position limits are enforced.
-"""
+Continuous velocity control times out after 0.3 s without a fresh accepted
+command. Wrist roll uses a separate trajectory. See docs/PHYSICAL_ARM.md
+for startup, calibration, and testing."""
 
 import argparse
 import time
@@ -39,7 +13,6 @@ import numpy as np
 
 from motor_controller import MotorController
 from arm_kinematics import ArmKinematics
-from serial_link_receiver import SerialReceiver
 from tcp_server import TCPServer
 
 # ---------------------------------------------------------
@@ -51,7 +24,7 @@ NUM_JOINTS = 5
 LOOP_HZ = 50.0
 LOOP_DT = 1.0 / LOOP_HZ
 
-SERIAL_TIMEOUT = 0.3
+VELOCITY_TIMEOUT = 0.3
 
 DAMPING = 0.05
 MAX_JOINT_VELOCITY = 0.5  # rad/s
@@ -63,7 +36,6 @@ TELEOP_MAX_STEP_DEG = 10.0
 
 class RobotController:
 
-    # def __init__(self, port="/dev/ttyACM0", baud=115200):
     def __init__(self, host="0.0.0.0", tcp_port=5000):
 
         print("\nInitializing robot controller...")
@@ -81,18 +53,12 @@ class RobotController:
         self.q = self._get_current_joint_angles()
 
         # -------------------------------------------------
-        # Initialize kinematics and serial communication
+        # Initialize kinematics and TCP communication
         # -------------------------------------------------
 
         self.kinematics = ArmKinematics(
             camera_offset=CAMERA_OFFSET
         )
-
-        # Uncomment which reciever type used for the pi
-        # self.receiver = SerialReceiver(
-        #     port=port,
-        #     baud=baud
-        # )
 
         self.receiver = TCPServer(
             host=host,
@@ -118,7 +84,6 @@ class RobotController:
 
         print("Robot initialized.")
         print(f"Commanded joint angles (deg): {np.rad2deg(self.q)}")
-        # print(f"Serial port: {port}")
         print(f"TCP server: {host}:{tcp_port}")
         print(f"Control frequency: {LOOP_HZ:.0f} Hz")
         print("Waiting for laptop commands...\n")
@@ -173,7 +138,7 @@ class RobotController:
         return np.deg2rad(q_deg)
 
     # -----------------------------------------------------
-    # Serial message handling
+    # TCP message handling
     # -----------------------------------------------------
 
     def handle_message(self, msg):
@@ -534,7 +499,7 @@ class RobotController:
         # Communication watchdog.
         if (
             self.last_velocity_time is None
-            or time.monotonic() - self.last_velocity_time > SERIAL_TIMEOUT
+            or time.monotonic() - self.last_velocity_time > VELOCITY_TIMEOUT
         ):
             self.velocity[:] = 0.0
             self.active = False
@@ -631,7 +596,6 @@ class RobotController:
         # can release servo holding torque and allow the arm
         # to sag under gravity.
 
-        print("Serial connection closed.")
         print("Robot controller stopped.")
 
 

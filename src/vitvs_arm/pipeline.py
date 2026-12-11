@@ -1,25 +1,8 @@
-"""
-ViT-VS pipeline orchestration: desired image + current RGB-D frame -> camera velocity.
+"""Convert a desired image and live RGB-D frames to camera velocity.
 
-Connects the existing modules; no robot commands are sent from here.
-
-Output contract (handoff to the robot side):
-    v: (6, 1) float64 tensor on CPU, [vx, vy, vz, wx, wy, wz]
-       m/s and rad/s, camera optical frame (x right, y down, z forward)
-    valid=False always comes with v = 0 and a reason; zero velocity from a
-    failure is never convergence.
-
-Deviations from the ViT-VS reference code (AlessandroScherl/ViT-VS @ 9ff58d8):
-    - Patch centers mapped with exact half-pixel scaling (ref: idx*14+7, rounded).
-    - Normalized coordinates use the camera's calibrated intrinsics (ref: cx=W/2, cy=H/2).
-    - Features with missing/out-of-range depth are dropped (ref: depth set to 100 m).
-    - Velocity limited by linear/angular norm (ref: per-component clip at 1.0).
-    - Rank and condition checks on L; any failure gives zero velocity and resets the EMA.
-    - Converged = median matched-feature distance within 1.5 patches for 5 frames
-      (ref code judges convergence from ground-truth pose error in simulation).
-    - Initial rotation scored on digitally rotated images with all mutual matches
-      (ref code moves its simulated camera to each candidate and uses 48 pairs).
-"""
+Each result carries a (6, 1) float64 CPU tensor in [vx, vy, vz, wx, wy, wz]
+order, in m/s and rad/s in the optical frame. Invalid results carry zero
+velocity and a reason. The pipeline computes commands without sending them."""
 
 import time
 from dataclasses import dataclass, field
@@ -70,8 +53,8 @@ class PipelineConfig:
     # Converged when the median distance between matched features stays within
     # goal_patches for goal_frames consecutive valid frames. Distance is
     # measured in patches per axis because a patch is ~29 x 22 px at 640 x 480;
-    # 1.5 also accepts a one-patch diagonal offset.
-    goal_patches: float = 1.5
+    # 1.5 also accepts a one-patch diagonal offset. None disables the goal check.
+    goal_patches: Optional[float] = 1.5
     goal_frames: int = 5
 
     # Seed for the random choice of matches; None = different every run
@@ -379,19 +362,20 @@ class IBVSPipeline:
         """Check convergence, then smooth and apply the deadband to the outgoing velocity."""
         cfg = self.config
 
-        # Goal check: median matched-feature distance within the margin
+        # Always measure patch error for the live diagnostics.
         result.patch_error = self.median_patch_error(result, cfg.patch_size_px(image_wh))
-        if result.patch_error <= cfg.goal_patches:
-            self._goal_count += 1
-        else:
-            self._goal_count = 0
+        if cfg.goal_patches is not None:
+            if result.patch_error <= cfg.goal_patches:
+                self._goal_count += 1
+            else:
+                self._goal_count = 0
 
-        if self._goal_count >= cfg.goal_frames:
-            # Converged: zero velocity; EMA cleared so no motion carries over
-            self._v_prev = None
-            result.v = torch.zeros(6, 1, dtype=torch.float64)
-            result.converged = True
-            return
+            if self._goal_count >= cfg.goal_frames:
+                # Converged: zero velocity; EMA cleared so no motion carries over
+                self._v_prev = None
+                result.v = torch.zeros(6, 1, dtype=torch.float64)
+                result.converged = True
+                return
 
         # EMA: first valid velocity passes through (as in the ref code)
         if self._v_prev is None:
