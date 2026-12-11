@@ -17,6 +17,12 @@ Main ViT-VS program: RealSense camera -> DINOv2 + IBVS pipeline -> velocity link
              --still-thresh 2.0    mean abs grayscale frame difference (0-255) counted as still
              --still-frames 3      consecutive still frames before the next measurement
              --settle-timeout 5.0  s after STOP; not still by then -> STOP, back to idle
+    background mask (--bg-color; off by default):
+             --bg-color black|white|green|blue   turn on the HSV mask with this preset;
+                                   only object patches are matched (main loop and
+                                   rotation estimate)
+             --fg-fraction 0.5     a patch is object if more than this fraction of its
+                                   pixels are not background
 
 Flow:
     1. 'd'  capture the desired image (idle only)
@@ -39,6 +45,9 @@ Flow:
        --goal-frames then counts cycles; EMA (--alpha) is kept across cycles.
     keys: space = emergency stop (always sends STOP, back to idle),
           q or closing the window = quit
+    with --bg-color: 'b' then left-click the background in the right image =
+          sample its HSV range (idle/teleop only; re-masks the desired image),
+          'm' = tint the patches excluded from matching
 
 Every exit path (q, window closed, Ctrl+C, error) sends a STOP message first.
 """
@@ -56,9 +65,10 @@ from vitvs_arm.camera.realsense import RealSenseCamera
 from vitvs_arm.comms.serial_link import DryRunLink, SerialLink
 from vitvs_arm.comms.tcp_link import TCPLink
 from vitvs_arm.pipeline import IBVSPipeline, PipelineConfig
+from vitvs_arm.vision.background_mask import PRESETS, sample_hsv_range
 from vitvs_arm.vision.visualization import (
     GREEN, RED, YELLOW,
-    JitterMeter, draw_matches, draw_message_panel, draw_panel, side_by_side,
+    JitterMeter, draw_matches, draw_message_panel, draw_panel, shade_background_patches, side_by_side,
 )
 
 WINDOW = "ViT-VS (left: desired, right: current)"
@@ -98,6 +108,7 @@ def parse_args():
     add_tuning_args(p)
     add_goal_args(p)
     add_settle_args(p)
+    add_background_args(p)
     args = p.parse_args()
 
     if not args.dry_run and not args.host:
@@ -105,7 +116,26 @@ def parse_args():
     check_tuning_args(p, args)
     check_goal_args(p, args)
     check_settle_args(p, args)
+    check_background_args(p, args)
     return args
+
+
+def add_background_args(p):
+    """HSV background mask: match only patches on the object, not the plain background."""
+    defaults = PipelineConfig()
+    g = p.add_argument_group("background mask (--bg-color)")
+    g.add_argument("--bg-color", choices=sorted(PRESETS),
+                   help="turn on the HSV background mask with this color's starting range; "
+                        "refine it live with 'b' + a click on the background (default off)")
+    g.add_argument("--fg-fraction", type=float, default=defaults.fg_fraction,
+                   help="a patch may be matched if more than this fraction of its pixels are "
+                        f"not background, 0-1 (default {defaults.fg_fraction})")
+
+
+def check_background_args(p, args):
+    """Reject an out-of-range --fg-fraction via p.error."""
+    if not 0 <= args.fg_fraction < 1:
+        p.error("--fg-fraction must be in [0, 1)")
 
 
 def add_goal_args(p):
@@ -175,6 +205,7 @@ def pipeline_config(args):
         angular_deadband=args.angular_deadband,
         goal_patches=args.goal_patches,
         goal_frames=args.goal_frames,
+        fg_fraction=args.fg_fraction,
     )
 
 
@@ -237,6 +268,11 @@ class UiState:
     frame_diff: float = float("nan")       # latest mean abs grayscale difference, 0-255
     cycle: int = 0                         # measurements in this run, shown on the panel
     last_patch_error: float = float("nan")
+
+    # Background mask (--bg-color)
+    show_mask: bool = False                # 'm': tint the patches excluded from matching
+    sampling: bool = False                 # 'b' pressed: the next click samples the background
+    click: Optional[tuple] = None          # (x, y) of the last left click in the window
 
     def show(self, lines, color):
         """Set the message lines and their color for the panel."""
@@ -317,13 +353,43 @@ def settle_lines(ui, args, cfg):
     ]
 
 
-def render(ui, frame, r, cfg, jitter):
+def render(ui, frame, r, cfg, jitter, pipe):
     """Window image: matches + velocity panel while servoing, else both images + messages."""
     if r is not None:
         canvas = draw_matches(ui.desired_view, frame.color, r)
+    else:
+        canvas = side_by_side(ui.desired_view, frame.color)
+
+    if ui.show_mask and pipe.background is not None:
+        w = frame.color.shape[1]
+        if ui.desired_view is not None:
+            shade_background_patches(canvas[:, :w], pipe.foreground_grid(ui.desired_view).cpu().numpy())
+        shade_background_patches(canvas[:, w:], pipe.foreground_grid(frame.color).cpu().numpy())
+
+    if r is not None:
         return np.vstack([canvas, draw_panel(canvas.shape[1], r, cfg, jitter.stats())])
-    canvas = side_by_side(ui.desired_view, frame.color)
     return np.vstack([canvas, draw_message_panel(canvas.shape[1], ui.lines, ui.lines_color)])
+
+
+def describe_range(hsv_range):
+    """Short text of an HSVRange, e.g. "H 0-179  S 0-255  V 0-50"."""
+    return "  ".join(f"{c} {lo}-{hi}" for c, lo, hi in zip("HSV", hsv_range.lower, hsv_range.upper))
+
+
+def sample_background(ui, pipe, frame):
+    """Handle a click after 'b': sample the background color on the current (right) image."""
+    x, y = ui.click
+    ui.click = None
+    h, w = frame.color.shape[:2]
+    if not (w <= x < 2 * w and y < h):
+        ui.show(["click on the background in the RIGHT (current) image", "or press 'b' again to cancel"], RED)
+        return
+    ui.sampling = False
+    hsv_range = sample_hsv_range(frame.color, x - w, y)
+    pipe.set_background(hsv_range)   # also re-masks the desired image
+    ui.show([f"background sampled: {describe_range(hsv_range)}",
+             "'m' shows the masked patches"], GREEN)
+    print(f"Background range sampled: {describe_range(hsv_range)}")
 
 
 def start_servo(ui, pipe, link, jitter, frame, no_rotation):
@@ -398,6 +464,18 @@ def main():
 
             ui = UiState()
 
+            if args.bg_color:
+                pipe.set_background(PRESETS[args.bg_color])
+                print(f"Background mask: {args.bg_color} ({describe_range(pipe.background)}), "
+                      f"fg fraction > {cfg.fg_fraction}; 'b' + click to sample, 'm' to show")
+
+            def on_mouse(event, x, y, flags, param):
+                if event == cv2.EVENT_LBUTTONDOWN:
+                    ui.click = (x, y)
+
+            cv2.namedWindow(WINDOW)
+            cv2.setMouseCallback(WINDOW, on_mouse)
+
             while True:
                 try:
                     frame = cam.read()
@@ -450,7 +528,13 @@ def main():
                 if ui.state in (MOVE, SETTLE):
                     ui.show(settle_lines(ui, args, cfg), YELLOW)
 
-                cv2.imshow(WINDOW, render(ui, frame, r, cfg, jitter))
+                if ui.click is not None:
+                    if ui.sampling and ui.state in (IDLE, TELEOP):
+                        sample_background(ui, pipe, frame)
+                    else:
+                        ui.click = None   # clicks only matter after 'b'
+
+                cv2.imshow(WINDOW, render(ui, frame, r, cfg, jitter, pipe))
                 key = cv2.waitKey(1) & 0xFF
 
                 window_closed = cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1
@@ -503,7 +587,20 @@ def main():
                     print("Desired image captured")
 
                 elif key == ord("s") and ui.state in (IDLE, TELEOP):
+                    ui.sampling = False
                     start_servo(ui, pipe, link, jitter, frame, args.no_rotation)
+
+                elif key == ord("b") and pipe.background is not None and ui.state in (IDLE, TELEOP):
+                    # Sampling only while not servoing, so the mask never changes mid-run
+                    ui.sampling = not ui.sampling
+                    if ui.sampling:
+                        ui.show(["click on the background in the RIGHT (current) image",
+                                 f"current range: {describe_range(pipe.background)}   ('b' cancels)"], YELLOW)
+                    else:
+                        ui.show(["background sampling cancelled"], YELLOW)
+
+                elif key == ord("m") and pipe.background is not None:
+                    ui.show_mask = not ui.show_mask
 
                 elif key == ord("c") and ui.state == WAIT_ROTATE and link.needs_manual_confirm:
                     # Next loop iteration reads a fresh frame after the rotation

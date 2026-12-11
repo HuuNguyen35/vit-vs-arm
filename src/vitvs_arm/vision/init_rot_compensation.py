@@ -117,7 +117,9 @@ def estimate_initial_rotation(
     grid_w=22,
     beta=1,
     threshold=None,
-    min_matches=24
+    min_matches=24,
+    desired_mask=None,
+    current_grid_mask=None,
 ):
     """Estimate the initial in-plane camera rotation (ViT-VS paper, Eq. 4).
 
@@ -131,6 +133,9 @@ def estimate_initial_rotation(
         threshold: optional minimum cosine similarity for a match to count
             (the ViT-VS reference code uses none).
         min_matches: minimum mutual matches for a rotation to be scored.
+        desired_mask: optional (N,) bool, True = desired patch may be matched.
+        current_grid_mask: optional (grid_w, grid_w) bool for the unrotated
+            current image; it is rotated with each candidate.
 
     Returns:
         best_angle: camera rotation about +z in degrees (see ROTATION_ANGLES).
@@ -170,6 +175,18 @@ def estimate_initial_rotation(
         desired_normalized
         @ rotation_normalized.transpose(1, 2)
     )
+
+    # Optional background masks: excluded patches get -inf, so they are never
+    # the best match and are dropped as non-finite in the mean
+    if desired_mask is not None:
+        S[:, ~desired_mask, :] = float("-inf")
+    if current_grid_mask is not None:
+        # Same rot90 on the (rows, cols) grid as on the image's (H, W)
+        rotated_masks = torch.stack([
+            torch.rot90(current_grid_mask, k=k, dims=(0, 1)).flatten()
+            for k in ROTATIONS
+        ])                                                          # (R, N)
+        S = S.masked_fill(~rotated_masks[:, None, :], float("-inf"))
 
     # 4. Forward and reverse matching
     best_scores, best_indices = S.max(dim=2)
