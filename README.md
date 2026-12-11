@@ -39,7 +39,7 @@ vit-vs-arm/
 │   ├── vision/          preprocessing, dinov2, matching, geometry,
 │   │                    init_rot_compensation, visualization
 │   ├── ibvs/            interaction_matrix.py, controller.py
-│   ├── comms/           serial_link.py (message format, dry-run link, serial stub)
+│   ├── comms/           TCP client and dry-run logging
 │   ├── pipeline.py      IBVSPipeline: desired image + frame -> camera velocity
 │   └── run.py           main program (keyboard-driven)
 ├── tests/               hand-held camera tests + numeric interaction-matrix check
@@ -66,22 +66,21 @@ interaction-matrix test. DINOv2 is downloaded by `torch.hub` on first use.
 
 ## Running
 
-Main program. `--dry-run` prints the messages instead of sending them; the serial
-link to the Pi is not implemented yet.
+The main program connects to the Pi over TCP. Use `--dry-run` to print robot
+commands locally while running the camera and vision pipeline.
 
 ```powershell
-.venv\Scripts\python.exe -m vitvs_arm.run --dry-run [--no-rotation] [--quiet] [--alpha 0.8] [--gain 0.03] [--goal-patches 1.5] [--goal-frames 5]
+.venv\Scripts\python.exe -m vitvs_arm.run --host tinpi.local --tcp-port 5000
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run
 ```
 
-Stop-and-settle mode (`--settle`) measures only while the arm is still. Each cycle
-takes one image, holds its velocity for `--move-time` s, sends STOP, then waits until
-consecutive frames stop changing (`--settle-min`, `--still-thresh`, `--still-frames`,
-`--settle-timeout`). The gain becomes `--step-fraction / --move-time`, and
-`--goal-frames` counts cycles. The panel shows the live frame difference for tuning
-the threshold. It needs a static scene; see `--help` for all units and defaults.
+By default, continuous visual servoing runs with the patch-based goal check
+disabled. Add `--forgiving-margin` to stop automatically when median
+matched-feature error is at most 1.5 patches for 5 consecutive valid
+measurements.
 
 ```powershell
-.venv\Scripts\python.exe -m vitvs_arm.run --dry-run --settle [--move-time 0.5] [--step-fraction 0.3] [--still-thresh 2.0]
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run --forgiving-margin
 ```
 
 Background mask (`--bg-color black|white|green|blue`, off by default) is for a plain,
@@ -108,7 +107,7 @@ excluded. The servo panel shows the object-patch counts (desired/current).
 | `q` or closing the window | quit (sends STOP) |
 
 Each frame while servoing sends one message: `OK` (velocity to execute), `STOP` (bad
-frame: zero velocity, the loop keeps running) or `CONVERGED` (zero velocity, back to idle).
+frame: zero velocity, the loop keeps running) or `CONVERGED` (with `--forgiving-margin`, zero velocity and back to idle).
 
 Tests (no robot involved; you move the camera by hand):
 
@@ -154,8 +153,6 @@ Done and hand-tested with the camera: camera module, DINOv2 features, matching,
 rotation estimate, IBVS controller with limits and EMA, pipeline, dry-run program.
 
 Not done yet:
-- Serial link to the Pi (`SerialLink` raises `NotImplementedError`; format is a draft
-  to agree with Alex).
 - Per-frame CSV log for evaluation (convergence time, velocity stability, latency).
 - Gain, limit and goal-margin tuning on the arm. Final positioning error will come from
   the arm's forward kinematics (pose at the desired view vs. at convergence).

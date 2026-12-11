@@ -1,7 +1,7 @@
 """
 TCP client for the Windows laptop.
 
-Preserves the existing JSON-lines protocol and SerialLink-style API:
+Sends robot commands using the JSON-lines protocol:
     send_velocity(result)
     send_stop(reason)
     send_rotate(angle_deg) -> seq
