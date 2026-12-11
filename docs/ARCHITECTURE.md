@@ -32,10 +32,10 @@ through a PCA9685, and is not in this repository.
   there is no undistortion step. Depth scale 0.001 m per count.
 - **Laptop:** Windows, Python 3.11 venv, PyTorch with CUDA. `select_device()` also
   supports Apple MPS and CPU.
-- **Link:** USB serial cable to the Pi (transport and format still to finalize).
+- **Link:** TCP to the Pi, port 5000 by default.
 
 Main dependencies: PyTorch + torchvision (DINOv2 via `torch.hub`), OpenCV (display,
-color conversion), pyrealsense2, NumPy. pyserial will be needed for the serial link.
+color conversion), pyrealsense2, and NumPy.
 
 ## 3. Modules
 
@@ -53,7 +53,9 @@ color conversion), pyrealsense2, NumPy. pyserial will be needed for the serial l
 | `ibvs/interaction_matrix.py` | `compute_feature_error` (current - desired, interleaved), `interaction_matrix` (2N, 6), `filter_valid_depths` (0.3-1.0 m). |
 | `ibvs/controller.py` | `validate_inputs`, `validate_interaction_matrix` (rank 6, condition <= 1000), `compute_camera_velocity` (v = -lambda L+ e), `limit_camera_velocity` (norm scaling), `velocity_stabilization` (EMA). All raise `ValueError` with a reason. |
 | `pipeline.py` | `PipelineConfig`, `IBVSPipeline` (`set_desired`, `set_background`, `step`, `estimate_rotation`, `start_run`, `reset`), `StepResult`, `RotationEstimate`. |
-| `comms/serial_link.py` | Draft message format, `DryRunLink` (prints messages), `SerialLink` (stub until agreed with Alex). |
+| `comms/tcp_link.py` | TCP client and robot message builders. |
+| `comms/dry_run_link.py` | Prints robot commands locally in dry-run mode. |
+| `robot/tcp_server.py` | Raspberry Pi TCP server. |
 | `run.py` | Main program: camera, pipeline, link, window and keyboard state machine. |
 
 ## 4. Per-frame data flow (`IBVSPipeline.step`)
@@ -70,7 +72,7 @@ color conversion), pyrealsense2, NumPy. pyserial will be needed for the serial l
 | 7. Error and L | `compute_feature_error`, `interaction_matrix` | e (2M', 1), L (2M', 6) |
 | 8. Control | `compute_camera_velocity` (rank and condition checks) | v_raw (6, 1) |
 | 9. Limit | `limit_camera_velocity` (0.05 m/s, 0.2 rad/s, one common scale) | (6, 1) |
-| 10. Goal check | median match offset in patches per axis <= 1.5 for 5 frames | CONVERGED -> v = 0 |
+| 10. Optional goal check | with `--forgiving-margin`, median match offset <= 1.5 patches for 5 valid frames | CONVERGED -> v = 0 |
 | 11. EMA | `velocity_stabilization`, alpha 0.8; first valid velocity passes through | `StepResult.v` |
 
 Features run on the GPU; from step 3 on, points go to the CPU and the IBVS math runs
@@ -105,7 +107,7 @@ about 29.1 x 21.8 native pixels.
                   estimate failed  -> STOP, IDLE
     WAIT_ROTATE --'c' (dry run) or rotate_done from the Pi (polled each frame)--> SERVO
     WAIT_ROTATE --no rotate_done within 30 s--> STOP, IDLE
-    SERVO --CONVERGED--> IDLE
+    SERVO --CONVERGED (with --forgiving-margin)--> IDLE
     any   --space--> STOP (always), IDLE
     any   --'q' or window closed--> STOP, exit
     IDLE/TELEOP --'b' then click (--bg-color only)--> new background range, same state
@@ -115,7 +117,7 @@ In SERVO every frame sends one velocity message. A bad frame sends STOP but the 
 keeps running and resumes on the next good frame. The rotation margin (best minus
 second-best candidate score) is shown with the rotate request.
 
-## 7. Message format (draft, to agree with Alex)
+## 7. TCP message format
 
 One JSON object per line, UTF-8, newline-terminated:
 
@@ -125,10 +127,9 @@ One JSON object per line, UTF-8, newline-terminated:
     laptop -> Pi  {"type": "rotate", "seq": 3, "t": ..., "angle_deg": 90}
     Pi -> laptop  {"type": "rotate_done", "seq": 3}
 
-`t` is the laptop wall-clock time. Proposed rules for the Pi: stop if no message for
-0.3 s, stop on STOP or CONVERGED, ignore lines that do not parse. `DryRunLink` prints
-these lines; `SerialLink` is not implemented yet (needs a USB-TTL adapter to the Pi
-UART or Pi USB-C gadget mode, since both ends are USB hosts).
+`t` is the laptop wall-clock time. The Pi stops velocity control after 0.3 s
+without an accepted velocity command, holds position on STOP or CONVERGED, and
+ignores lines that do not parse. `DryRunLink` prints commands locally.
 
 ## 8. Failure handling
 

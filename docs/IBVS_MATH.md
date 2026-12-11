@@ -836,9 +836,11 @@ $$
 d_{\mathrm{med}}=\operatorname{median}_k\,d_k
 $$
 
-If d_med <= 1.5 patches, a counter is increased; otherwise it is reset to
-zero. When the counter reaches 5 consecutive valid frames, the step reports
-converged, outputs zero velocity and clears the EMA state.
+In the main program, `--forgiving-margin` enables this check. If d_med is at
+most 1.5 patches, a counter increases. An above-threshold measurement resets
+the counter to zero. At 5 consecutive valid frames within the margin, the step
+reports convergence, outputs zero velocity, and clears the EMA state. The
+default run still displays the patch error and leaves this stop disabled.
 
 The threshold of 1.5 patches (43.6 px horizontally, 32.7 px vertically)
 also accepts a one-patch diagonal offset; it is forgiving for hand tests and
@@ -1175,9 +1177,9 @@ Compared with AlessandroScherl/ViT-VS @ 9ff58d8 (list kept at the top of
   scale (Section 18); the reference clips each component at 1.0.
 - L must have rank 6 and condition number <= 1000 (Section 15); any failure
   gives zero velocity and resets the EMA.
-- Converged = median matched-feature distance within 1.5 patches for 5
-  frames (Section 19); the reference judges convergence from the
-  ground-truth pose error in simulation.
+- The optional goal check uses median matched-feature distance within 1.5
+  patches for 5 valid frames (Section 19). The reference judges convergence
+  from ground-truth pose error in simulation.
 - The initial rotation is scored on digitally rotated images using all
   mutual matches (Section 21), and a candidate needs at least 24 mutual
   matches; the reference moves its simulated camera to each candidate and

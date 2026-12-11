@@ -43,7 +43,7 @@ import cv2
 import numpy as np
 
 from vitvs_arm.camera.realsense import RealSenseCamera
-from vitvs_arm.comms.serial_link import DryRunLink
+from vitvs_arm.comms.dry_run_link import DryRunLink
 from vitvs_arm.comms.tcp_link import TCPLink
 
 WINDOW = "camera velocity jog test"
