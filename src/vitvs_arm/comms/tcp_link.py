@@ -1,15 +1,4 @@
-"""
-TCP client for the Windows laptop.
-
-Sends robot commands using the JSON-lines protocol:
-    send_velocity(result)
-    send_stop(reason)
-    send_rotate(angle_deg) -> seq
-    poll_rotate_done(seq) -> bool
-    close()
-
-The Pi runs TCPServer and listens on 0.0.0.0:5000 by default.
-"""
+"""Send newline-delimited JSON robot commands from the laptop over TCP."""
 
 from __future__ import annotations
 

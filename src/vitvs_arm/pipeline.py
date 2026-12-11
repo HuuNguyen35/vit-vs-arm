@@ -1,25 +1,8 @@
-"""
-ViT-VS pipeline orchestration: desired image + current RGB-D frame -> camera velocity.
+"""Convert a desired image and live RGB-D frames to camera velocity.
 
-Connects the existing modules; no robot commands are sent from here.
-
-Output contract (handoff to the robot side):
-    v: (6, 1) float64 tensor on CPU, [vx, vy, vz, wx, wy, wz]
-       m/s and rad/s, camera optical frame (x right, y down, z forward)
-    valid=False always comes with v = 0 and a reason; zero velocity from a
-    failure is never convergence.
-
-Deviations from the ViT-VS reference code (AlessandroScherl/ViT-VS @ 9ff58d8):
-    - Patch centers mapped with exact half-pixel scaling (ref: idx*14+7, rounded).
-    - Normalized coordinates use the camera's calibrated intrinsics (ref: cx=W/2, cy=H/2).
-    - Features with missing/out-of-range depth are dropped (ref: depth set to 100 m).
-    - Velocity limited by linear/angular norm (ref: per-component clip at 1.0).
-    - Rank and condition checks on L; any failure gives zero velocity and resets the EMA.
-    - Optional patch-based convergence uses median matched-feature distance
-      (ref code judges convergence from ground-truth pose error in simulation).
-    - Initial rotation scored on digitally rotated images with all mutual matches
-      (ref code moves its simulated camera to each candidate and uses 48 pairs).
-"""
+Each result carries a (6, 1) float64 CPU tensor in [vx, vy, vz, wx, wy, wz]
+order, in m/s and rad/s in the optical frame. Invalid results carry zero
+velocity and a reason. The pipeline computes commands without sending them."""
 
 import time
 from dataclasses import dataclass, field
