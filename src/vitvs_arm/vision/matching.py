@@ -90,7 +90,27 @@ def compute_cyclical_distance(matched_back, grid_w=22):
 
     return D
 
-def match_features(desired_features, current_features, grid_w=22, generator=None):
+def mask_similarity(similarity_matrix, desired_mask=None, current_mask=None):
+    """Exclude patches from matching by setting their similarities to -inf.
+
+    Args:
+        similarity_matrix: (N_d, N_c) cosine similarities.
+        desired_mask: optional (N_d,) bool, True = patch may be matched.
+        current_mask: optional (N_c,) bool, True = patch may be matched.
+
+    Returns:
+        A masked copy; the input is not modified.
+    """
+    masked = similarity_matrix.clone()
+    if desired_mask is not None:
+        masked[~desired_mask, :] = float("-inf")
+    if current_mask is not None:
+        masked[:, ~current_mask] = float("-inf")
+    return masked
+
+
+def match_features(desired_features, current_features, grid_w=22, generator=None,
+                   desired_mask=None, current_mask=None):
     """Select up to 24 random mutual nearest-neighbour patch matches.
 
     The selection among mutual matches is random; pass a seeded `generator`
@@ -102,6 +122,9 @@ def match_features(desired_features, current_features, grid_w=22, generator=None
         current_features: (1, 484, D) current descriptors.
         grid_w: patches per side of the square grid.
         generator: optional torch.Generator for the random sampling.
+        desired_mask: optional (484,) bool on the features' device; only True
+            patches may be matched (e.g. object, not background). None = all.
+        current_mask: same for the current image.
 
     Returns:
         selected_desired_idx: (M,) desired patch indices, M <= 24.
@@ -110,6 +133,9 @@ def match_features(desired_features, current_features, grid_w=22, generator=None
     """
     # Compute pairwise cosine similarity
     similarity_matrix = compute_similarity(desired_features,current_features)
+    masked = desired_mask is not None or current_mask is not None
+    if masked:
+        similarity_matrix = mask_similarity(similarity_matrix, desired_mask, current_mask)
 
     # Find forward and round-trip correspondences
     best_indices, matched_back, best_scores = compute_bidirectional_matches(similarity_matrix)
@@ -119,6 +145,11 @@ def match_features(desired_features, current_features, grid_w=22, generator=None
 
     # Extract desired indices with perfect round-trip consistency
     mutual = torch.nonzero(D == 0).squeeze(1) # 1D tensor that contains the index of where distance is 0
+
+    if masked:
+        # An all -inf row and column can still "round-trip" through argmax index 0;
+        # keep only pairs whose similarity is real (both patches allowed)
+        mutual = mutual[torch.isfinite(best_scores[mutual])]
 
     # Number of valid mutual correspondences
     num_mutual = mutual.shape[0]

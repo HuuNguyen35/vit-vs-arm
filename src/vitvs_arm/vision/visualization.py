@@ -80,6 +80,25 @@ def side_by_side(desired, current):
     return np.hstack([left, current])
 
 
+def shade_background_patches(image, foreground_grid, color=RED, strength=0.45):
+    """Tint the patches that are excluded from matching, in place.
+
+    Args:
+        image: (H, W, 3) BGR image (e.g. one half of the side-by-side canvas).
+        foreground_grid: (grid_w, grid_w) bool array, True = patch may be matched.
+            Cells are spread evenly over the image, matching the squashed
+            DINOv2 input.
+        color: tint color.
+        strength: blend weight of the tint, 0-1.
+    """
+    h, w = image.shape[:2]
+    background = (~np.asarray(foreground_grid)).astype(np.uint8)
+    shaded = cv2.resize(background, (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+    tint = np.empty_like(image)
+    tint[:] = color
+    image[shaded] = cv2.addWeighted(image, 1.0 - strength, tint, strength, 0)[shaded]
+
+
 def draw_matches(desired, current, r):
     """Desired | current side by side with a line per match.
 
@@ -133,9 +152,12 @@ def draw_panel(width, r, cfg, jitter=None):
     if r.converged:
         text(panel, "AT GOAL", (width - 150, 25), GREEN, 0.8)
 
+    object_patches = ""
+    if "fg_patches" in r.extra:
+        object_patches = "   object patches {}/{}".format(*r.extra["fg_patches"])
     text(panel,
          f"matches {r.n_matches}   depth ok {r.n_valid}   median error {r.patch_error:.2f} patches   "
-         f"cond {r.condition:.0f}   latency {r.latency_ms:.0f} ms   seq {r.seq}",
+         f"cond {r.condition:.0f}   latency {r.latency_ms:.0f} ms   seq {r.seq}{object_patches}",
          (10, 50))
 
     limits = (cfg.max_linear,) * 3 + (cfg.max_angular,) * 3

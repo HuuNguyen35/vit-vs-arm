@@ -45,13 +45,14 @@ color conversion), pyrealsense2, NumPy. pyserial will be needed for the serial l
 | `camera/depth.py` | `get_feature_depths`: depth in meters at the rounded feature pixels, 0 = invalid or out of bounds. |
 | `vision/preprocessing.py` | `preprocess_image`: BGR -> RGB, 308x308 bicubic resize (aspect ratio not kept), ImageNet normalization -> (1, 3, 308, 308). |
 | `vision/dinov2.py` | `load_model` (`dinov2_vits14`), `extract_features` (block 11, no final norm) -> (1, 484, 384), `apply_feature_binning` (beta = 1) -> (1, 484, 3456). |
-| `vision/matching.py` | `match_features`: cosine similarity, exact mutual nearest neighbours, up to 24 random pairs. `match_orb_features` is a stub. |
+| `vision/matching.py` | `match_features`: cosine similarity, exact mutual nearest neighbours, up to 24 random pairs; optional per-patch masks exclude patches (similarity -inf, non-finite pairs dropped). `match_orb_features` is a stub. |
+| `vision/background_mask.py` | Classical HSV background mask: `HSVRange`, `PRESETS` (black, white, green, blue), `background_pixel_mask` (`cv2.inRange`), `patch_foreground_mask` (fraction of object pixels per patch on the squashed 22x22 grid > `fg_fraction`), `sample_hsv_range` (click sample: min/max per channel + margin H 10, S 40, V 40). Hue wrap (red) not handled. |
 | `vision/geometry.py` | `patch2grid`, `grid2pixel` (+6.5 patch center), `resized2original` (half-pixel scaling, sizes as (W, H)), `pixel2normalized`. |
-| `vision/init_rot_compensation.py` | `estimate_initial_rotation`: scores rot90 candidates; `ROTATION_ANGLES` = (0, 90, 180, -90), camera rotation about +z, positive = clockwise seen from behind. |
-| `vision/visualization.py` | Live view: `draw_matches`, `draw_panel` (velocity bars, status), `JitterMeter` (velocity jitter for tuning alpha and gain). |
+| `vision/init_rot_compensation.py` | `estimate_initial_rotation`: scores rot90 candidates; `ROTATION_ANGLES` = (0, 90, 180, -90), camera rotation about +z, positive = clockwise seen from behind. Optional masks: the current grid mask is rotated with each candidate. Still needs 24 mutual matches per candidate. |
+| `vision/visualization.py` | Live view: `draw_matches`, `draw_panel` (velocity bars, status, object-patch counts), `shade_background_patches` (mask overlay), `JitterMeter` (velocity jitter for tuning alpha and gain). |
 | `ibvs/interaction_matrix.py` | `compute_feature_error` (current - desired, interleaved), `interaction_matrix` (2N, 6), `filter_valid_depths` (0.3-1.0 m). |
 | `ibvs/controller.py` | `validate_inputs`, `validate_interaction_matrix` (rank 6, condition <= 1000), `compute_camera_velocity` (v = -lambda L+ e), `limit_camera_velocity` (norm scaling), `velocity_stabilization` (EMA). All raise `ValueError` with a reason. |
-| `pipeline.py` | `PipelineConfig`, `IBVSPipeline` (`set_desired`, `step`, `estimate_rotation`, `start_run`, `reset`), `StepResult`, `RotationEstimate`. |
+| `pipeline.py` | `PipelineConfig`, `IBVSPipeline` (`set_desired`, `set_background`, `step`, `estimate_rotation`, `start_run`, `reset`), `StepResult`, `RotationEstimate`. |
 | `comms/serial_link.py` | Draft message format, `DryRunLink` (prints messages), `SerialLink` (stub until agreed with Alex). |
 | `run.py` | Main program: camera, pipeline, link, window and keyboard state machine. |
 
@@ -61,7 +62,7 @@ color conversion), pyrealsense2, NumPy. pyserial will be needed for the serial l
 |---|---|---|
 | 0. Freshness | frame number must increase | else STOP "stale frame" (EMA kept) |
 | 1. Features | `preprocess_image`, `extract_features`, `apply_feature_binning` | (1, 484, 3456) |
-| 2. Matching | `match_features` against the cached desired features | M <= 24 index pairs |
+| 2. Matching | `match_features` against the cached desired features; with a background range, only object patches in both images (`patch_foreground_mask`) | M <= 24 index pairs |
 | 3. Pixels | `patch2grid`, `grid2pixel`, `resized2original` | (M, 2) native px, both images |
 | 4. Depth | `get_feature_depths` at the **current** pixels | (M,) m, float32 |
 | 5. Normalize | `pixel2normalized` with the camera intrinsics | (M, 2) float64 |
@@ -77,7 +78,10 @@ in float64 (tiny matrices, avoids backend linear-algebra gaps). `run.py` then se
 `StepResult` to the link: `OK` with v, `STOP` with zero v and a reason, or `CONVERGED`.
 
 The desired image goes through step 1 once in `set_desired`, which also stores its
-size and resets the EMA and goal counter.
+size and resets the EMA and goal counter. It also keeps a copy of the image so that
+`set_background` (a new HSV range, e.g. from a click sample) can recompute the
+desired mask without recapturing. With no background range set (the default), no
+masks are used and matching is unchanged.
 
 ## 5. Coordinate chain
 
@@ -104,6 +108,8 @@ about 29.1 x 21.8 native pixels.
     SERVO --CONVERGED--> IDLE
     any   --space--> STOP (always), IDLE
     any   --'q' or window closed--> STOP, exit
+    IDLE/TELEOP --'b' then click (--bg-color only)--> new background range, same state
+    any   --'m' (--bg-color only)--> toggle the mask overlay
 
 In SERVO every frame sends one velocity message. A bad frame sends STOP but the loop
 keeps running and resumes on the next good frame. The rotation margin (best minus

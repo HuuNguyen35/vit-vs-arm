@@ -32,6 +32,7 @@ from vitvs_arm.vision.dinov2 import load_model, extract_features, apply_feature_
 from vitvs_arm.vision.matching import match_features
 from vitvs_arm.vision.geometry import patch2grid, grid2pixel, resized2original, pixel2normalized
 from vitvs_arm.vision.init_rot_compensation import estimate_initial_rotation
+from vitvs_arm.vision.background_mask import patch_foreground_mask
 from vitvs_arm.camera.depth import get_feature_depths
 from vitvs_arm.ibvs.interaction_matrix import (
     compute_feature_error,
@@ -75,6 +76,10 @@ class PipelineConfig:
 
     # Seed for the random choice of matches; None = different every run
     seed: Optional[int] = None
+
+    # Background mask (only when a background range is set): a patch may be
+    # matched if more than this fraction of its pixels are not background
+    fg_fraction: float = 0.5
 
     # Zero the outgoing command when both smoothed speeds are within these limits.
     linear_deadband: float = 0.0   # m/s
@@ -152,6 +157,10 @@ class IBVSPipeline:
 
         self._desired_features = None
         self._desired_wh = None
+        self._desired_bgr = None          # kept to recompute its mask when the background changes
+        self._desired_fg = None           # (N,) bool on device, None = no background mask
+        self._background = None           # HSVRange, None = mask off
+        self.last_fg_counts = None        # (desired, current) matchable patches of the last match
         self._v_prev = None
         self._goal_count = 0
         self._last_frame_number = None
@@ -171,11 +180,43 @@ class IBVSPipeline:
         """
         self._desired_features = self.extract(color_bgr)
         self._desired_wh = (color_bgr.shape[1], color_bgr.shape[0])
+        self._desired_bgr = color_bgr.copy()
+        self._desired_fg = self.foreground_mask(color_bgr)
         self.reset()
 
     @property
     def has_desired(self):
         return self._desired_features is not None
+
+    # Background mask
+
+    def set_background(self, hsv_range):
+        """Set the background color range (None turns the mask off).
+
+        The desired image's mask is recomputed, so a new range can be sampled
+        after the desired image was captured.
+        """
+        self._background = hsv_range
+        if self._desired_bgr is not None:
+            self._desired_fg = self.foreground_mask(self._desired_bgr)
+
+    @property
+    def background(self):
+        return self._background
+
+    def foreground_grid(self, color_bgr):
+        """(grid_w, grid_w) bool tensor on the device, True = patch may be matched; None if mask off."""
+        if self._background is None:
+            return None
+        cfg = self.config
+        mask = patch_foreground_mask(color_bgr, self._background, cfg.input_size,
+                                     cfg.patch_size, cfg.fg_fraction)
+        return mask.reshape(cfg.grid_w, cfg.grid_w).to(self.device)
+
+    def foreground_mask(self, color_bgr):
+        """(N,) bool tensor on the device in patch-index order; None if mask off."""
+        grid = self.foreground_grid(color_bgr)
+        return None if grid is None else grid.flatten()
 
     # Stages
 
@@ -206,10 +247,17 @@ class IBVSPipeline:
             pixels [u, v], row i of one matching row i of the other.
         """
         current_features = self.extract(color_bgr)
+        current_fg = self.foreground_mask(color_bgr)
+
+        if current_fg is None:
+            self.last_fg_counts = None
+        else:
+            self.last_fg_counts = (int(self._desired_fg.sum()), int(current_fg.sum()))
 
         desired_idx, current_idx, _ = match_features(
             self._desired_features, current_features,
             grid_w=self.config.grid_w, generator=self._generator,
+            desired_mask=self._desired_fg, current_mask=current_fg,
         )
 
         current_wh = (color_bgr.shape[1], color_bgr.shape[0])
@@ -311,6 +359,8 @@ class IBVSPipeline:
 
         try:
             desired_px, current_px = self.match_dino(frame.color)
+            if self.last_fg_counts is not None:
+                result.extra["fg_patches"] = self.last_fg_counts   # (desired, current)
             v = self.compute_velocity(desired_px, current_px, frame.depth_frame, result)
             result.valid = True
             self._apply_goal_and_ema(v, result, (frame.color.shape[1], frame.color.shape[0]))
@@ -411,6 +461,8 @@ class IBVSPipeline:
             self._desired_features,
             grid_w=cfg.grid_w,
             beta=cfg.beta,
+            desired_mask=self._desired_fg,
+            current_grid_mask=self.foreground_grid(color_bgr),
         )
 
         scores = mean_scores.tolist()
