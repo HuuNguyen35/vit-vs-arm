@@ -1,39 +1,8 @@
-"""
-Camera velocity jog test: checks the Pi's camera-velocity -> joint mapping.
+"""Diagnose camera-to-joint mapping with a single-axis jog and an image-motion estimate.
 
-Sends ONE known camera velocity (e.g. +vx only) to robot_controller on the Pi
-for a fixed time, then STOP, and measures how the image moved. A correct
-mapping moves the camera only along the commanded axis, so the image should
-change in one way only (see the table). No IBVS, no DINOv2.
-
-Run from the repo root with the camera plugged in, robot_controller running
-on the Pi, and a hand on the space bar:
-    .venv\\Scripts\\python.exe tests\\camera_velocity_jog_test.py [--host tinpi.local]
-        [--speed 0.02] [--wspeed 0.1] [--duration 1.0] [--settle 1.0] [--dry-run]
-
-Keys (in the window):
-    1 2 3 4 5 6    jog +vx +vy +vz +wx +wy +wz
-    ! @ # $ % ^    (shift + 1-6) jog the same axis in the negative direction
-    space          STOP now
-    q              STOP and quit
-
-Expected image motion for a POSITIVE jog (camera optical frame:
-x right, y down, z forward; image dx > 0 = content moves right, dy > 0 =
-content moves down, rot > 0 = content turns clockwise on screen):
-    +vx  camera moves right     -> dx < 0
-    +vy  camera moves down      -> dy < 0
-    +vz  camera moves forward   -> scale > 1 (zoom in)
-    +wx  camera tilts up        -> dy > 0
-    +wy  camera pans right      -> dx < 0
-    +wz  camera rolls clockwise (seen from behind) -> rot < 0
-The other numbers should stay near 0 (dx, dy, rot) or 1 (scale). A 5-joint
-arm cannot do every axis cleanly, so some leakage is expected; a WRONG sign
-or a different axis moving most means the mapping is wrong.
-
-Image motion comes from ORB features + a RANSAC similarity fit between the
-frame before the jog and a frame --settle seconds after STOP. Needs some
-texture in view.
-"""
+Uses ORB and RANSAC on images captured before and after the jog. The verdict
+checks the expected motion component's sign and minimum magnitude. See
+docs/PHYSICAL_ARM.md for launch commands and docs/ARCHITECTURE.md for axis checks."""
 
 import argparse
 import time
@@ -43,7 +12,7 @@ import cv2
 import numpy as np
 
 from vitvs_arm.camera.realsense import RealSenseCamera
-from vitvs_arm.comms.serial_link import DryRunLink
+from vitvs_arm.comms.dry_run_link import DryRunLink
 from vitvs_arm.comms.tcp_link import TCPLink
 
 WINDOW = "camera velocity jog test"
