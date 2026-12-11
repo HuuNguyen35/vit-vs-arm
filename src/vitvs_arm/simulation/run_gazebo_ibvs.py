@@ -61,18 +61,6 @@ def main():
 
     calibration = camera.wait_for_calibration()
 
-        # Stretch desired image to match the camera's pixel coordinate system.
-    desired_bgr = cv2.resize(
-        desired_bgr,
-        (calibration.width, calibration.height),
-        interpolation=cv2.INTER_LINEAR,
-    )
-
-    print(
-        f"Desired image resized for IBVS: "
-        f"{desired_bgr.shape[1]}x{desired_bgr.shape[0]}"
-    )
-
     print("Gazebo camera calibration:")
     print(f"  Resolution: {calibration.width}x{calibration.height}")
     print(f"  fx: {calibration.K[0, 0]:.3f}")
@@ -160,6 +148,7 @@ def main():
 
     finally:
         pipeline.reset()
+        cv2.destroyAllWindows()
         print("IBVS pipeline stopped.")
 
 
