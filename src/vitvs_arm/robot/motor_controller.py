@@ -6,6 +6,21 @@ import board
 from adafruit_pca9685 import PCA9685
 
 
+# Calibration of this arm to the DH model in arm_kinematics.py:
+#     servo_deg = direction * joint_deg + offset
+# Directions from teleop: shoulder, elbow and wrist pitch '+' lowered the
+# link while the model's + raises it. Offsets from the home pose measured
+# with an inclinometer: upper arm 60 deg above horizontal, forearm 5 deg
+# above horizontal, camera axis 40 deg below horizontal. Base offset does not
+# affect the camera Jacobian; roll 0 is absorbed by the camera mount rotation.
+SERVO_DIRECTIONS = [1.0, -1.0, -1.0, -1.0, 1.0]
+SERVO_OFFSETS = [0.0, 60.0, -55.0, 105.0, 0.0]
+
+# Home in servo degrees, so it stays the same physical pose whatever the
+# calibration (the old joint-angle home [120, 0, 0, 160, 0] clipped to this)
+HOME_SERVO_DEG = [120.0, 0.0, 0.0, 150.0, 0.0]
+
+
 class MotorController:
     """
     ROT3U 5-DOF robotic arm motor controller.
@@ -48,12 +63,12 @@ class MotorController:
         # Mechanical calibration parameters
         self.servo_offsets = (
             servo_offsets if servo_offsets is not None
-            else [0.0] * self.num_joints
+            else list(SERVO_OFFSETS)
         )
 
         self.servo_directions = (
             servo_directions if servo_directions is not None
-            else [1.0] * self.num_joints
+            else list(SERVO_DIRECTIONS)
         )
 
         if len(self.channels) != self.num_joints:
@@ -76,16 +91,22 @@ class MotorController:
 
         self.frequency = frequency
 
-        # Store last commanded servo angles
-        self.home_angles = np.array([140, 0, 60, 0, 0], dtype=float)
-        self.current_angles = self.joint_to_servo_angles(
-            np.deg2rad(self.home_angles)
-        )
+        # Home as joint angles (deg) for this calibration; last commanded
+        # servo angles start at home (move_joints assumes the arm is there)
+        self.home_angles = np.rad2deg(self.servo_to_joint_angles(HOME_SERVO_DEG))
+        self.current_angles = np.array(HOME_SERVO_DEG, dtype=float)
 
         print("Motor controller initialized.")
         print(f"PCA9685 address: 0x{address:02X}")
         print(f"PWM frequency: {frequency} Hz")
         print(f"Servo channels: {self.channels}")
+
+    def servo_to_joint_angles(self, servo_deg):
+        """Inverse of joint_to_servo_angles (no clipping): servo degrees -> joint radians."""
+        servo_deg = np.asarray(servo_deg, dtype=float)
+        offsets = np.asarray(self.servo_offsets, dtype=float)
+        directions = np.asarray(self.servo_directions, dtype=float)
+        return np.deg2rad((servo_deg - offsets) / directions)
 
     def joint_to_servo_angles(self, q):
         """
@@ -292,23 +313,10 @@ class MotorController:
 
 
     def home(self, duration=1.0):
-        """
-        Move all servos to their desired home positions.
-
-        Servo order (base to wrist):
-            Joint 0: 120 degrees
-            Joint 1: 0 degrees
-            Joint 2: 60 degrees
-            Joint 3: 0 degrees
-            Joint 4: 0 degrees
-        """
-
-        home_angles_deg = [120, 0, 0, 160, 0]
-
-        home_angles = np.deg2rad(home_angles_deg)
+        """Move all servos to HOME_SERVO_DEG (servo degrees, base to wrist roll)."""
 
         self.move_joints(
-            home_angles,
+            self.servo_to_joint_angles(HOME_SERVO_DEG),
             duration=duration
         )
 

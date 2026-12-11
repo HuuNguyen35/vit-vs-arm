@@ -110,14 +110,16 @@ class ArmKinematics:
         # Define camera/tool transformation
         # -----------------------------------------
 
-        # Camera optical center is offset along
-        # the local Z-axis of the final DH frame.
-
+        # Camera optical frame (x right, y down, z forward), so jacobe() is in
+        # the frame the laptop's IBVS velocity uses. The optical axis is the
+        # last DH frame's +z, offset along it. The camera is turned +90 deg
+        # about that axis: image right = DH +y (from the +vy jog test, where
+        # the base turned the camera right), image down = DH -x.
         self.robot.tool = SE3.Trans(
             0,
             0,
             self.camera_offset
-        )
+        ) * SE3.Rz(np.pi / 2)
 
     def forward_kinematics(self, q):
 
