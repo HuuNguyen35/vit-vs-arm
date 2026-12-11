@@ -70,7 +70,31 @@ Main program. `--dry-run` prints the messages instead of sending them; the seria
 link to the Pi is not implemented yet.
 
 ```powershell
-.venv\Scripts\python.exe -m vitvs_arm.run --dry-run [--no-rotation] [--quiet] [--alpha 0.8] [--gain 0.03]
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run [--no-rotation] [--quiet] [--alpha 0.8] [--gain 0.03] [--goal-patches 1.5] [--goal-frames 5]
+```
+
+Stop-and-settle mode (`--settle`) measures only while the arm is still. Each cycle
+takes one image, holds its velocity for `--move-time` s, sends STOP, then waits until
+consecutive frames stop changing (`--settle-min`, `--still-thresh`, `--still-frames`,
+`--settle-timeout`). The gain becomes `--step-fraction / --move-time`, and
+`--goal-frames` counts cycles. The panel shows the live frame difference for tuning
+the threshold. It needs a static scene; see `--help` for all units and defaults.
+
+```powershell
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run --settle [--move-time 0.5] [--step-fraction 0.3] [--still-thresh 2.0]
+```
+
+Background mask (`--bg-color black|white|green|blue`, off by default) is for a plain,
+single-color background. A classical HSV threshold marks background pixels. A DINOv2
+patch may be matched only if more than `--fg-fraction` (0.5) of its pixels are not
+background. Background patches are excluded before mutual nearest-neighbour matching
+in both the main loop and the rotation estimate, so all matches come from the object.
+The color tag sets a starting HSV range. Press `b` and click the background in the
+right image to replace it with a sampled range, and press `m` to see which patches are
+excluded. The servo panel shows the object-patch counts (desired/current).
+
+```powershell
+.venv\Scripts\python.exe -m vitvs_arm.run --dry-run --bg-color black [--fg-fraction 0.5]
 ```
 
 | Key | Action |
@@ -78,6 +102,8 @@ link to the Pi is not implemented yet.
 | `d` | capture the desired image (idle only) |
 | `s` | start: rotation estimate, rotate request, then the IBVS loop |
 | `c` | dry run: confirm the rotation was done by hand |
+| `b`, then left-click | with `--bg-color`: sample the background color in the right image (idle/teleop) |
+| `m` | with `--bg-color`: toggle the tint on patches excluded from matching |
 | space | emergency stop: always sends STOP, back to idle |
 | `q` or closing the window | quit (sends STOP) |
 
