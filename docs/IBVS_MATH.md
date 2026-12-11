@@ -245,8 +245,13 @@ $$
 \operatorname{valid}(i)\iff k(j(i))=i
 $$
 
-In the code this is tested as D_i = 0 with the cyclical distance of Section 7,
-which is the same condition.
+In the code this is tested as D_i = 0 with the cyclical distance of Section 7.
+When HSV background masking is enabled, both patches in a pair must have a
+foreground pixel fraction above the threshold, which defaults to 0.5.
+The matcher sets excluded
+rows and columns of the similarity matrix to minus infinity before taking
+the maxima and discards pairs with non-finite scores. In the rest of this
+section, the mutual set contains only eligible pairs when masking is enabled.
 
 ### Random Selection of M <= 24 Pairs
 
@@ -349,17 +354,16 @@ $$
 
 ### Camera Used
 
-RealSense D435i color stream at 640 x 480. The pipeline uses the calibrated
-intrinsics reported by the active stream (`RealSenseCamera.get_intrinsics`):
+The RealSense D435i color stream defaults to 640 x 480. The pipeline uses
+the intrinsics reported by the active stream. Example values from the
+project camera, also used as defaults by `pixel2normalized`, are
 
 $$
 f_x=612.37,\quad f_y=612.63,\quad c_x=320.70,\quad c_y=248.30\quad\text{(pixels)}
 $$
 
-The stream reports zero distortion coefficients, so there is no undistortion
-step and the pinhole equations apply directly. The same values are the
-defaults of `pixel2normalized`. Depth is aligned to the color stream, so it
-shares these intrinsics.
+The pipeline uses a pinhole model without an undistortion step. Depth is
+aligned to the color stream and shares its pixel geometry.
 
 ---
 
@@ -457,8 +461,8 @@ Depth is read only for the current image, at each current matched pixel:
 1. Round the native patch center (u, v) to the nearest integer pixel.
 2. If it lies inside the image, read `depth_frame.get_distance(u, v)` from
    the depth frame aligned to the color image. This already returns meters
-   (raw z16 value times the depth scale 0.001), so the scale is not applied
-   again.
+   (raw z16 value times the device's depth scale), so the scale is not
+   applied again.
 3. A non-finite or non-positive reading, or a pixel outside the image, gives
    Z = 0, which marks the depth as invalid.
 
@@ -696,7 +700,9 @@ a unit-independent measure.
 
 ## 16. Moore-Penrose Pseudoinverse
 
-L is 2N x 6 with 2N >= 6, so it has no ordinary inverse. The pseudoinverse:
+L is 2N x 6. For N > 3 it is rectangular. For N = 3 and full rank it
+is square and its pseudoinverse equals its ordinary inverse. In both cases,
+the code uses the pseudoinverse:
 
 $$
 L^+=V\Sigma^+U^T\in\mathbb{R}^{6\times2N},
@@ -765,10 +771,12 @@ $$
 \dot e=-\lambda LL^+e
 $$
 
-LL^+ projects onto the column space of L, so the part of e in that space
-decays as e^{-lambda t}. With more than 3 features (2N > 6), e generally
-has a component outside the column space that this controller cannot remove,
-and convergence is local only.
+LL^+ projects onto the column space of L. For a fixed projector, as in a
+local linearization, the component of e in that space decays as
+e^{-lambda t} and the orthogonal component is unchanged. With more than
+three features, only the component in the current column space is acted
+on instantaneously. The projector can change with the image and depth, so
+the fixed-projector result alone does not establish convergence.
 
 In practice convergence also depends on correct matches, depth accuracy,
 calibration, the control rate, and how well the arm follows the command. The
@@ -847,8 +855,8 @@ also accepts a one-patch diagonal offset; it is forgiving for hand tests and
 is expected to be tightened on the arm. The median makes the test robust to
 a few wrong matches.
 
-The reference code judges convergence from the ground-truth pose error in
-simulation, which is not available here.
+The reference code judges convergence from ground-truth pose error in
+simulation. The physical runner has no ground-truth pose input.
 
 ---
 
@@ -878,9 +886,9 @@ no time constant, so its physical response time depends on the loop rate.
 
 - The first valid velocity after a reset passes through unsmoothed
   (v_t = v_t^new), as in the reference code.
-- The EMA state is reset on any failure, on convergence, and when a new
-  desired image is set (`set_desired`); the failure and new-desired cases
-  also reset the convergence counter.
+- A failed calculation on a fresh frame or a new desired image resets the
+  EMA and goal counter. Convergence clears the EMA. Starting a new run
+  resets both as well as the freshness check.
 - Failure means any of: fewer than 3 matches, fewer than 3 features with
   valid depth, invalid L (rank, condition, non-finite values) or a
   non-finite velocity. The output is then zero velocity with valid = False
@@ -889,6 +897,15 @@ no time constant, so its physical response time depends on the loop rate.
 - Stale frame: if the frame number is not newer than the last processed
   one, the step outputs zero velocity with valid = False but keeps the EMA
   state and the convergence counter, since nothing new was measured.
+
+### Optional Velocity Deadband
+
+After EMA, the code compares the smoothed linear and angular speed norms
+with their thresholds in m/s and rad/s. If either threshold is enabled and
+both norms are at or below their respective thresholds, the outgoing
+six-component command is zero. That result stays valid and the EMA
+retains the smoothed value as history. Both thresholds default to zero,
+which disables this check.
 
 ---
 
@@ -900,8 +917,9 @@ Code: `vision/init_rot_compensation.py` (`estimate_initial_rotation`),
 ViT-VS paper: Section III-B, Equation 4.
 
 DINOv2 features are not rotation invariant, so a large initial roll about the
-optical axis can produce wrong matches. Before servoing, the code tests four
-digital rotations of the current image.
+optical axis can produce wrong matches. Before servoing, the runner tests
+four digital rotations of the current image unless started with
+`--no-rotation`.
 
 ### Candidates
 
@@ -923,8 +941,10 @@ desired view gives +90, i.e. the arm should roll it back clockwise.
 
 For each candidate, binned descriptors (same features as the main loop) are
 matched to the cached desired descriptors with exact mutual nearest
-neighbours (Section 6), with no threshold and no random sampling. With
-mutual set M_theta and forward scores a_i:
+neighbours (Section 6), with no similarity threshold or random sampling in
+the main runner. With background masking enabled, the current patch mask
+rotates with its candidate and both masks restrict the eligible pairs.
+With mutual set M_theta and forward scores a_i:
 
 $$
 J(\theta)=
@@ -941,7 +961,9 @@ $$
 If every candidate is -inf, the estimate fails. The margin J(theta*) minus
 the second-best finite score is shown to the user (infinite if only one
 candidate is finite) as a measure of how clear the choice is. The arm is then
-asked to rotate the camera by theta* about its optical axis.
+asked to rotate the camera by theta* about its optical axis when theta* is
+nonzero. The live runner waits for the Pi's acknowledgment. Dry run waits
+for manual confirmation.
 
 ### Known Limitation
 
@@ -953,11 +975,15 @@ not compared on equal terms.
 
 ---
 
-## 22. Camera-to-Robot Integration (background, robot side)
+## 22. Camera-to-Robot Integration
 
-Background for the robot side (Alex, Raspberry Pi 5); not implemented in
-this repo. This repo stops at v_c in the camera optical frame at the optical
-center.
+The laptop sends v_c at the optical center over TCP. The Pi uses
+`ArmKinematics.get_jacobian()` to compute a camera-frame Jacobian at the
+current commanded joint configuration. The robot tool transform accounts
+for the 15 mm camera offset along the final DH frame's +Z and the +90°
+mount rotation about that axis. The frame-change formulas below describe
+the geometry. The Pi controller uses the resulting camera-frame Jacobian
+directly. [Physical-arm handoff](PHYSICAL_ARM.md)
 
 ### Rotating the Twist
 
@@ -990,11 +1016,20 @@ v=J(q)\,\dot q,
 J(q)\in\mathbb{R}^{6\times m}
 $$
 
-An unconstrained solution is q_dot = J^+ v; real commands must also respect
-joint and velocity limits, singularities and hardware safety. If m < 6, then
-rank(J) <= m < 6 and an arbitrary 6-D twist cannot be realized; the residual
-v_requested - J q_dot must be handled on the robot side. This project assumes
-the arm can follow all 6 components.
+With five joints, J has shape 6×5 and rank at most five. The arm can only
+approximate an arbitrary six-component twist. The Pi uses damped least squares:
+
+$$
+\dot q=J^T(JJ^T+\mu^2 I_6)^{-1}v_c,
+\qquad
+\mu=0.05
+$$
+
+`RobotController.camera_velocity_to_joint_velocity()` solves the
+linear system directly. The controller limits joint velocity, blocks steps
+farther into a servo limit, integrates the joint targets over the loop time,
+and clamps the resulting targets in calibrated servo coordinates. The
+commanded joint state provides no measurement of the actual arm pose.
 
 ---
 
@@ -1009,6 +1044,7 @@ depth filter.
 | Extract | Block-11 patch tokens | (1, 484, 384) |
 | Bin | Binned descriptors (beta = 1) | (1, 484, 3456) |
 | Match | Similarity matrix | (484, 484) |
+| Mask | Optional desired and current patch eligibility | (484,) bool each |
 | Match | Forward / reverse / round-trip indices | (484,) each |
 | Match | Cyclical distance D | (484,) |
 | Match | Selected desired / current indices, scores | (M,) each |
@@ -1025,7 +1061,8 @@ depth filter.
 | Controller | v_c | (6, 1) float64 |
 | Limit | v_c^lim | (6, 1) |
 | Goal check | Median patch error | scalar |
-| EMA | Command | (6, 1) float64, CPU |
+| EMA | Smoothed velocity | (6, 1) float64, CPU |
+| Deadband | Outgoing command | (6, 1) float64, CPU |
 
 ---
 
@@ -1118,7 +1155,10 @@ $$
 v_c\leftarrow\min\left(1,\frac{0.05}{\|v\|},\frac{0.2}{\|\omega\|}\right)v_c
 $$
 
-### 10. Goal Check
+### 10. Patch Error and Optional Goal Check
+
+The pipeline records the median patch error for diagnostics. The following
+stop condition applies in the main runner only with `--forgiving-margin`.
 
 $$
 \operatorname{median}_k d_k\le1.5\text{ patches for 5 frames}
@@ -1134,14 +1174,20 @@ v_t=\alpha v_c+(1-\alpha)v_{t-1},
 \alpha=0.8\quad(v_t=v_c\text{ on the first valid frame})
 $$
 
+### 12. Optional Deadband
+
+The outgoing command is zero when the deadband is enabled and both
+smoothed speed norms are within their thresholds. See Section 20.
+
 ### Output
 
 $$
 v_t=\begin{bmatrix}v_x&v_y&v_z&\omega_x&\omega_y&\omega_z\end{bmatrix}^T
 $$
 
-in m/s and rad/s, camera optical frame, at the optical center. Any failure
-in steps 2 to 8 gives v = 0, valid = False and resets the EMA.
+in m/s and rad/s, camera optical frame, at the optical center. The outgoing
+command uses the smoothed twist or zero on convergence, an invalid result,
+or a deadband hit. A calculation failure on a fresh frame clears the EMA.
 
 ---
 
@@ -1163,8 +1209,7 @@ in steps 2 to 8 gives v = 0, valid = False and resets the EMA.
 
 ## 26. Deviations from the Reference Implementation
 
-Compared with AlessandroScherl/ViT-VS @ 9ff58d8 (list kept at the top of
-`src/vitvs_arm/pipeline.py`):
+Compared with AlessandroScherl/ViT-VS @ 9ff58d8:
 
 - Patch centers are mapped with exact half-pixel scaling (Section 10); the
   reference uses idx * 14 + 7, rounded (about 0.5 px difference).
@@ -1186,6 +1231,8 @@ Compared with AlessandroScherl/ViT-VS @ 9ff58d8 (list kept at the top of
   uses 48 pairs.
 - A stale frame (frame number not newer than the last) gives zero velocity
   but keeps the EMA and convergence counter (Section 20).
+- Optional HSV masking restricts patch matching (Sections 6 and 21), and
+  the optional velocity deadband zeroes small smoothed commands (Section 20).
 
 ---
 

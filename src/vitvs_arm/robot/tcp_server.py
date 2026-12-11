@@ -1,14 +1,4 @@
-"""
-Nonblocking TCP server for the Raspberry Pi robot controller.
-
-Drop-in transport interface for the existing RobotController:
-    read_messages() -> list[dict]
-    send_rotate_done(seq)
-    close()
-
-The server listens for one laptop client. The control loop never waits for
-a client to connect or for incoming bytes. A disconnected laptop can reconnect.
-"""
+"""Accept one laptop client and exchange newline-delimited JSON over TCP."""
 
 from __future__ import annotations
 

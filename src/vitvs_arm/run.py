@@ -1,39 +1,7 @@
-"""
-Main ViT-VS program: RealSense camera -> DINOv2 + IBVS pipeline -> velocity link.
+"""Run RealSense visual servoing with live TCP control or local dry-run logging.
 
-    .venv\\Scripts\\python.exe -m vitvs_arm.run --dry-run       # no Pi: prints messages
-    Live Pi link: python -m vitvs_arm.run --host tinpi.local --tcp-port 5000
-    --forgiving-margin enables automatic stopping at 1.5 patches for 5 valid frames.
-    velocity deadband (applied after EMA smoothing):
-             --linear-deadband 0    linear speed threshold in m/s
-             --angular-deadband 0   angular speed threshold in rad/s
-             Both thresholds default to zero, which disables the deadband.
-    background mask (--bg-color; off by default):
-             --bg-color black|white|green|blue   turn on the HSV mask with this preset;
-                                   only object patches are matched (main loop and
-                                   rotation estimate)
-             --fg-fraction 0.5     a patch is object if more than this fraction of its
-                                   pixels are not background
-
-Flow:
-    1. 'd'  capture the desired image (idle or teleop)
-    2. move the camera / arm to the start pose
-    3. 's'  start: initial rotation estimate -> rotate request -> wait until
-            done (dry run: press 'c'; Pi link: polled each frame, 30 s timeout)
-            -> IBVS loop
-    4. loop sends one velocity message per frame:
-         OK         velocity to execute
-         STOP       bad frame (no matches/depth, ill-conditioned): zero velocity,
-                    loop keeps running and resumes when data is valid again
-         CONVERGED  with --forgiving-margin: zero velocity, back to idle
-    keys: space = emergency stop (always sends STOP, back to idle),
-          q or closing the window = quit
-    with --bg-color: 'b' then left-click the background in the right image =
-          sample its HSV range (idle/teleop only; re-masks the desired image),
-          'm' = tint the patches excluded from matching
-
-Every exit path (q, window closed, Ctrl+C, error) sends a STOP message first.
-"""
+This entry point owns the keyboard-driven state machine. Use --help for
+options, README.md for controls, and docs/ARCHITECTURE.md for state transitions."""
 
 import argparse
 import math
@@ -114,7 +82,7 @@ def check_background_args(p, args):
 
 
 def add_tuning_args(p):
-    """Velocity tuning options shared with tests/pipeline_live_test.py."""
+    """Register the velocity smoothing, gain, and deadband options."""
     defaults = PipelineConfig()
     p.add_argument("--alpha", type=float, default=defaults.alpha,
                    help=f"EMA weight of the newest velocity, 0 < alpha <= 1 (default {defaults.alpha}, paper value)")

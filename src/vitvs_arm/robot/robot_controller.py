@@ -1,35 +1,9 @@
 
-"""
-Main Raspberry Pi robot controller.
+"""Drive the five-joint arm from TCP camera commands or local teleoperation.
 
-Laptop:
-    RealSense -> DINOv2 -> IBVS -> TCP
-
-Raspberry Pi:
-    TCPServer -> RobotController
-              -> ArmKinematics
-              -> MotorController
-              -> PCA9685 -> MG996R servos
-
-Run:
-    python src/vitvs_arm/robot/robot_controller.py --tcp-port 5000
-
-Protocol:
-    Laptop -> Pi:
-        vel      Camera velocity command
-        rotate   Camera rotation request
-
-    Pi -> Laptop:
-        rotate_done
-
-Safety:
-    - Reject malformed messages.
-    - Ignore duplicate/out-of-order sequence numbers.
-    - Stop motion if no valid velocity message arrives within timeout.
-    - STOP and CONVERGED hold the current commanded pose.
-    - Rotation is nonblocking and can be interrupted by STOP.
-    - Joint velocity and servo position limits are enforced.
-"""
+Continuous velocity control times out after 0.3 s without a fresh accepted
+command. Wrist roll uses a separate trajectory. See docs/PHYSICAL_ARM.md
+for startup, calibration, and testing."""
 
 import argparse
 import time

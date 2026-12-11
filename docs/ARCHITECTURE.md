@@ -1,38 +1,44 @@
 # ViT-VS System Architecture
 
-How the laptop side of the project is put together: modules, the per-frame data
-flow, the program states, the message format to the robot, and failure handling.
-The math behind each step is in [IBVS_MATH.md](IBVS_MATH.md).
+The laptop vision pipeline, Raspberry Pi controller, and their TCP interface.
+See [IBVS_MATH.md](IBVS_MATH.md) for the math and
+[PHYSICAL_ARM.md](PHYSICAL_ARM.md) for hardware setup and commands.
 
 ## 1. Scope and integration boundary
 
-The vision side (Tin, this repository) runs on a Windows laptop with an RTX 4060 and
-produces one camera velocity per frame:
+The laptop vision pipeline produces one camera velocity per processed frame:
 
     v = [vx, vy, vz, wx, wy, wz]^T    (6, 1), m/s and rad/s
 
 expressed in the camera optical frame (x right, y down, z forward) at the optical
-center. The robot side (Alex) runs on a Raspberry Pi 5 driving a 5-DOF hobby-servo arm
-through a PCA9685, and is not in this repository.
+center. The Raspberry Pi 5 receives that twist over TCP and drives a five-joint
+arm through a PCA9685. Both sides are implemented in this repository. A dry run
+uses the RealSense and prints commands locally.
 
-| Vision and IBVS (this repo) | Robot kinematics and actuation (Alex) |
+| Laptop | Raspberry Pi |
 |---|---|
 | Image and depth acquisition | Camera-to-robot transform |
-| DINOv2 features and matching | Forward/inverse kinematics, Jacobian |
+| DINOv2 features and matching | Forward kinematics and differential inverse kinematics |
 | Coordinate transforms, depth association | Joint velocities and joint limits |
 | Interaction matrix, IBVS control law | Motor commands, hardware safety |
-| Velocity limits, EMA, convergence check | Executing the initial rotation request |
-| STOP / CONVERGED decisions | Stopping when messages stop arriving |
+| Velocity limits, EMA, optional deadband and goal check | Executing the initial rotation request and joint jogs |
+| STOP / CONVERGED decisions | Holding position on STOP and timing out stale velocity commands |
+
+Gazebo is the current demo target. The repository contains a world and a target
+panel. Connecting a simulated RGB-D camera to the vision pipeline and applying
+its velocity commands in Gazebo remain integration work.
+[Gazebo world](../src/vitvs_arm/simulation/gazebo/worlds/ibvs_world.sdf)
 
 ## 2. Hardware and environment
 
-- **Camera:** Intel RealSense D435i, eye-in-hand. Color 640x480 BGR8 and depth z16
-  at 30 fps, depth aligned to the color image. Color intrinsics (read from the camera
-  at start): fx 612.37, fy 612.63, cx 320.70, cy 248.30 px; distortion all zero, so
-  there is no undistortion step. Depth scale 0.001 m per count.
-- **Laptop:** Windows, Python 3.11 venv, PyTorch with CUDA. `select_device()` also
-  supports Apple MPS and CPU.
-- **Link:** TCP to the Pi, port 5000 by default.
+- **Camera.** The RealSense D435i defaults to 640×480 BGR8 and z16 depth at
+  30 fps. Depth is aligned to color. The wrapper reads the color intrinsics
+  and depth scale from the active device. The pipeline uses the pinhole model
+  without an undistortion step.
+- **Laptop.** Python 3.11 or later. `select_device()` prefers CUDA, then MPS,
+  then CPU.
+- **Link.** The laptop defaults to `tinpi.local:5000`. The Pi defaults to
+  listening on `0.0.0.0:5000`.
 
 Main dependencies: PyTorch + torchvision (DINOv2 via `torch.hub`), OpenCV (display,
 color conversion), pyrealsense2, and NumPy.
@@ -56,6 +62,10 @@ color conversion), pyrealsense2, and NumPy.
 | `comms/tcp_link.py` | TCP client and robot message builders. |
 | `comms/dry_run_link.py` | Prints robot commands locally in dry-run mode. |
 | `robot/tcp_server.py` | Raspberry Pi TCP server. |
+| `robot/robot_controller.py` | Receives messages, runs the 50 Hz arm control loop, and handles joint jogs and wrist roll. |
+| `robot/arm_kinematics.py` | Five-joint DH model, camera tool transform, and camera-frame Jacobian. |
+| `robot/motor_controller.py` | Servo calibration, home pose, angle-to-PWM conversion, and PCA9685 output. |
+| `simulation/gazebo/` | Gazebo world and target-panel assets. |
 | `run.py` | Main program: camera, pipeline, link, window and keyboard state machine. |
 
 ## 4. Per-frame data flow (`IBVSPipeline.step`)
@@ -72,12 +82,14 @@ color conversion), pyrealsense2, and NumPy.
 | 7. Error and L | `compute_feature_error`, `interaction_matrix` | e (2M', 1), L (2M', 6) |
 | 8. Control | `compute_camera_velocity` (rank and condition checks) | v_raw (6, 1) |
 | 9. Limit | `limit_camera_velocity` (0.05 m/s, 0.2 rad/s, one common scale) | (6, 1) |
-| 10. Optional goal check | with `--forgiving-margin`, median match offset <= 1.5 patches for 5 valid frames | CONVERGED -> v = 0 |
-| 11. EMA | `velocity_stabilization`, alpha 0.8; first valid velocity passes through | `StepResult.v` |
+| 10. Patch error and optional goal check | Always compute median 2D match distance in patch units. With `--forgiving-margin`, require ≤ 1.5 patches for 5 valid measurements. | `patch_error` and optional CONVERGED with zero velocity |
+| 11. EMA | `velocity_stabilization`, alpha 0.8 by default. The first valid velocity after reset initializes the smoother. | Smoothed velocity |
+| 12. Optional deadband | Zero the outgoing twist when both smoothed speed norms are within their thresholds. Keep the EMA history. | `StepResult.v` |
 
-Features run on the GPU; from step 3 on, points go to the CPU and the IBVS math runs
-in float64 (tiny matrices, avoids backend linear-algebra gaps). `run.py` then sends
-`StepResult` to the link: `OK` with v, `STOP` with zero v and a reason, or `CONVERGED`.
+Feature extraction and matching run on the selected model device. Native pixel
+coordinates move to the CPU. Normalization and IBVS math run in float64.
+`run.py` passes the result to the link as `OK`, `STOP`, or `CONVERGED`. A
+deadbanded result remains `OK` with zero velocity.
 
 The desired image goes through step 1 once in `set_desired`, which also stores its
 size and resets the EMA and goal counter. It also keeps a copy of the image so that
@@ -100,22 +112,26 @@ about 29.1 x 21.8 native pixels.
 
 ## 6. Program states (`run.py`)
 
-    IDLE --'d'--> IDLE (desired image captured)
-    IDLE --'s'--> estimate rotation
+    IDLE <----'t'----> TELEOP (joint jogs in TELEOP)
+    IDLE/TELEOP --'d'--> capture desired image, stay in the current state
+    IDLE/TELEOP --'s' with --no-rotation--> SERVO (requires a desired image)
+    IDLE/TELEOP --'s'--> estimate rotation (requires a desired image)
                   angle 0          -> SERVO
                   angle != 0       -> send rotate request -> WAIT_ROTATE
-                  estimate failed  -> STOP, IDLE
+                  estimate failed  -> STOP, stay in the current state
     WAIT_ROTATE --'c' (dry run) or rotate_done from the Pi (polled each frame)--> SERVO
-    WAIT_ROTATE --no rotate_done within 30 s--> STOP, IDLE
+    WAIT_ROTATE --no rotate_done within 30 s (TCP only)--> STOP, IDLE
     SERVO --CONVERGED (with --forgiving-margin)--> IDLE
-    any   --space--> STOP (always), IDLE
-    any   --'q' or window closed--> STOP, exit
+    space on a normal frame --> send STOP, IDLE
+    'q' or window closed on a normal frame --> close link, attempt final STOP
     IDLE/TELEOP --'b' then click (--bg-color only)--> new background range, same state
     any   --'m' (--bg-color only)--> toggle the mask overlay
 
-In SERVO every frame sends one velocity message. A bad frame sends STOP but the loop
-keeps running and resumes on the next good frame. The rotation margin (best minus
-second-best candidate score) is shown with the rotate request.
+In SERVO each processed frame produces one velocity message. Invalid vision
+results send STOP and the loop resumes on the next valid frame. Camera read
+errors take a separate recovery path in Section 8. The rotation margin
+(best minus second-best candidate score) is shown with the rotate request.
+[Keyboard controls](../README.md#running-with-the-realsense)
 
 ## 7. TCP message format
 
@@ -124,48 +140,76 @@ One JSON object per line, UTF-8, newline-terminated:
     laptop -> Pi  {"type": "vel", "seq": 812, "t": 1733.412, "status": "OK",
                    "v": [vx, vy, vz, wx, wy, wz], "reason": ""}
                   status: OK | STOP | CONVERGED; STOP and CONVERGED carry v = 0
-    laptop -> Pi  {"type": "rotate", "seq": 3, "t": ..., "angle_deg": 90}
-    Pi -> laptop  {"type": "rotate_done", "seq": 3}
+    laptop -> Pi  {"type": "rotate", "seq": 813, "t": 1733.450, "angle_deg": 90}
+    laptop -> Pi  {"type": "teleop", "seq": 814, "t": 1733.500, "joint": 0, "delta_deg": 2}
+    Pi -> laptop  {"type": "rotate_done", "seq": 813}
 
-`t` is the laptop wall-clock time. The Pi stops velocity control after 0.3 s
-without an accepted velocity command, holds position on STOP or CONVERGED, and
-ignores lines that do not parse. `DryRunLink` prints commands locally.
+`t` is the laptop wall-clock time. The Pi accepts increasing sequence numbers
+and echoes the rotation request's sequence number in `rotate_done`. Joint
+indices 0–4 refer to base, shoulder, elbow, wrist pitch, and wrist roll.
+Teleop jogs are accepted while IBVS and rotation are inactive. `DryRunLink`
+prints commands locally.
 
 ## 8. Failure handling
 
 | Situation | Behavior |
 |---|---|
 | Too few matches or valid depths, rank < 6, condition > 1000, non-finite values | `step` returns valid=False, v = 0, a reason; EMA and goal counter reset; STOP sent; loop continues |
-| Stale frame (same frame number) | STOP for that frame, EMA and goal counter kept |
-| Camera read error | STOP if moving, back to IDLE, keep retrying |
-| Rotation estimate fails (no candidate with >= 24 mutual matches) | STOP, IDLE |
+| Stale frame (frame number does not increase) | STOP for that frame; keep the EMA and goal counter |
+| Camera read error | Send STOP if outside IDLE, return to IDLE, and retry. Only `q` is handled on that error iteration. |
+| Rotation estimate fails (no candidate with at least 24 mutual matches) | Send STOP and keep the state from which the run was started |
 | No rotate_done within 30 s (Pi link) | STOP, IDLE |
-| Space | STOP in every state |
-| q, window closed, Ctrl+C, any exception | `finally` sends STOP and closes the link |
+| Space | Send a software STOP when the normal keyboard handler runs |
+| Active velocity control without a fresh accepted command for more than 0.3 s | Pi stops velocity updates and holds the last commanded position |
+| q, window closed, Ctrl+C, or an error inside the protected camera session | Close the link and attempt a final STOP. A disconnected link can prevent delivery. |
 
-A zero velocity from a failure is never reported as convergence.
+STOP or CONVERGED received by the Pi clears active velocity control and cancels
+any wrist-roll trajectory. The velocity watchdog does not cover that separate
+roll trajectory. A roll request outside the servo limits is rejected without
+`rotate_done`, so the laptop can time out waiting for it. The Pi retains its
+last accepted sequence number across client connections, so a restarted laptop
+can have commands rejected until the sequence advances past that value.
 
 ## 9. Tests
 
-All tests are run by hand; only the interaction-matrix check uses synthetic data.
+The scripts under `tests/` are hardware diagnostics run by hand.
 
 | File | Checks |
 |---|---|
 | `tests/cam_test.py` | color and depth frames arrive |
 | `tests/cam_intrinsic_test.py` | prints the color intrinsics |
 | `tests/depth_test.py` | live depth overlay, distance at the image center |
-| `tests/interaction_matrix_test.py` | L against finite differences, error and row interleaving (no camera) |
-| `tests/pipeline_live_test.py` | full pipeline with the camera moved by hand: matches, velocity arrows, jitter, AT GOAL |
+| `tests/camera_velocity_jog_test.py` | Sends one camera-axis command at a time and measures image shift, scale, and roll. The verdict checks the expected component's sign and minimum magnitude. |
 
-`experiments/` holds earlier exploration scripts; they are kept for reference.
+The jog diagnostic bypasses DINOv2 and IBVS. It uses ORB and RANSAC to compare
+a frame before the jog with one after STOP and a settling delay. With image
+shift measured rightward and downward and image roll positive clockwise,
+these are the expected signs for positive commands:
+
+| Positive jog | Expected image change |
+|---|---|
+| `vx` | Shift left |
+| `vy` | Shift up |
+| `vz` | Scale increases |
+| `wx` | Shift down |
+| `wy` | Shift left |
+| `wz` | Roll counter-clockwise |
+
+The five-joint arm can produce motion on other axes during a jog. Read the
+full measured transform alongside the verdict.
+[Jog setup and keys](PHYSICAL_ARM.md#other-ways-to-test)
+
+`experiments/` includes hardware-free checks of feature error, depth filtering,
+coordinate mapping, and velocity smoothing, plus CUDA and feature exploration.
 
 ## 10. Evaluation plan
 
-Final positioning error comes from the arm's forward kinematics: Alex records the
-pose at the desired view and at convergence. Planned per-frame log (not yet written):
-convergence time, number of valid matches, velocity jitter (`JitterMeter`), and
-latency (`StepResult.latency_ms`). The ORB baseline (ORB 1000, brute-force Hamming
-with cross-check, top 24, same controller) is planned if time allows.
+For the simulation demo, compare image error and ground-truth camera pose error
+once the simulation loop is connected. Per-frame CSV logging and an ORB servoing
+baseline remain open. The separate jog diagnostic already uses ORB to measure
+image motion. On the physical setup, forward kinematics from commanded joint
+positions estimates the commanded camera pose. Measuring actual pose error
+requires feedback or an external measurement.
 
 ## 11. Open issues and risks
 
@@ -177,8 +221,8 @@ with cross-check, top 24, same controller) is planned if time allows.
   are scored on stretched content.
 - Frame freshness is checked by frame number only.
 - Velocity limits (0.05 m/s, 0.2 rad/s) are placeholders.
-- Whether the 5-DOF arm can follow all 6 velocity components is for the robot side
-  to handle.
+- The 6×5 arm Jacobian can only approximate an arbitrary six-component camera
+  twist. See [the robot Jacobian in the math reference](IBVS_MATH.md#robot-jacobian).
 
 ## 12. References
 
