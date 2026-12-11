@@ -115,19 +115,16 @@
           </geometry>
 
         </collision>
-
+        
         <visual name="target_visual">
 
-          <geometry>
-            <box>
-              <size>0.02 1.2 0.8</size>
-            </box>
-          </geometry>
+        <geometry>
+            <mesh>
+            <uri>model://target_image/target_image.obj</uri>
+            </mesh>
+        </geometry>
 
-          <material>
-            <ambient>0.9 0.9 0.9 1</ambient>
-            <diffuse>0.9 0.9 0.9 1</diffuse>
-          </material>
+        <cast_shadows>false</cast_shadows>
 
         </visual>
 
