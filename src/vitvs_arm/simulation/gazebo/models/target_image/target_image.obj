@@ -1,15 +1,15 @@
-
 # UV-mapped rectangular target plane
-# Dimensions: 1.2m x 0.8m
+# Dimensions: 0.8m x 0.6m
+# Aspect ratio: 4:3
 # Plane normal faces -X
 
 mtllib target_image.mtl
 usemtl TargetImage
 
-v 0 -0.6 -0.4
-v 0  0.6 -0.4
-v 0  0.6  0.4
-v 0 -0.6  0.4
+v 0 -0.4 -0.3
+v 0  0.4 -0.3
+v 0  0.4  0.3
+v 0 -0.4  0.3
 
 vt 0 0
 vt 1 0

@@ -34,6 +34,11 @@
       name="gz::sim::systems::SceneBroadcaster">
     </plugin>
 
+    <plugin
+      filename="gz-sim-sensors-system"
+      name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
 
     <!-- ===================================== -->
     <!-- LIGHTING                              -->
@@ -92,11 +97,7 @@
 
     </model>
 
-
-    <!-- ===================================== -->
     <!-- TARGET IMAGE PANEL                    -->
-    <!-- ===================================== -->
-
     <model name="target_image">
 
       <static>true</static>
@@ -131,6 +132,12 @@
       </link>
 
     </model>
+
+    <include>
+      <uri>model://free_camera</uri>
+      <name>ibvs_camera</name>
+      <pose>2 -0.25 1.2 0 0 0</pose>
+    </include>
 
   </world>
 

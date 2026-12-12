@@ -43,10 +43,10 @@ class PipelineConfig:
     alpha: float = 0.8
 
     # Safety limits; agree final values with the robot side
-    max_linear: float = 0.05      # m/s
-    max_angular: float = 0.2      # rad/s
+    max_linear: float = 0.01      # m/s
+    max_angular: float = 0.1      # rad/s
     min_depth: float = 0.3        # m
-    max_depth: float = 1.0        # m
+    max_depth: float = 5.0        # m
     max_condition: float = 1000.0
     min_features: int = 3
 
