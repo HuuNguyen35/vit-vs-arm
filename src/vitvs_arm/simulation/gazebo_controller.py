@@ -9,6 +9,7 @@ import time
 
 import cv2
 import numpy as np
+import argparse
 
 from threading import Event, Lock
 from gz.msgs10.pose_v_pb2 import Pose_V
@@ -55,9 +56,272 @@ X_LIMITS = (-0.5, 2.35)
 Y_LIMITS = (-1.0, 1.0)
 Z_LIMITS = (0.5, 2.0)
 
+# ============================================================
+# RANDOMIZED INITIAL POSE CONFIGURATION
+# ============================================================
+
+TARGET_POSITION = np.array([3.0, 0.0, 1.2])
+
+TARGET_WIDTH = 0.8
+TARGET_HEIGHT = 0.6
+
+CAMERA_WIDTH = 640
+CAMERA_HEIGHT = 480
+CAMERA_HORIZONTAL_FOV = 1.04719755
+
+RANDOM_X_RANGE = (1.97, 2.82)
+RANDOM_Y_RANGE = (-0.20, 0.20)
+RANDOM_Z_RANGE = (1.00, 1.40)
+
+RANDOM_ROLL_RANGE = (-5.0, 5.0)
+RANDOM_PITCH_RANGE = (-8.0, 8.0)
+RANDOM_YAW_RANGE = (-8.0, 8.0)
+
+MAX_RANDOM_ATTEMPTS = 100
+
+# ============================================================
+# CAMERA WORKSPACE
+# ============================================================
+
+# Update your existing X_LIMITS to this value.
+X_LIMITS = (-0.5, 2.85)
+
 # ---------------------------------------------------------------------
 # Quaternion helpers
 # ---------------------------------------------------------------------
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Gazebo IBVS camera controller"
+    )
+
+    parser.add_argument(
+        "--random-pose",
+        action="store_true",
+        help="Randomize the camera starting position and orientation"
+    )
+
+    parser.add_argument(
+        "--plot",
+        action="store_true",
+        help="Plot camera velocities after the IBVS run"
+    )
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed for reproducible starting poses"
+    )
+
+    return parser.parse_args()
+
+def euler_to_quaternion(roll, pitch, yaw):
+    """Convert roll, pitch, yaw in radians to [x, y, z, w]."""
+
+    cr = np.cos(roll / 2)
+    sr = np.sin(roll / 2)
+
+    cp = np.cos(pitch / 2)
+    sp = np.sin(pitch / 2)
+
+    cy = np.cos(yaw / 2)
+    sy = np.sin(yaw / 2)
+
+    x = sr * cp * cy - cr * sp * sy
+    y = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    w = cr * cp * cy + sr * sp * sy
+
+    return np.array([x, y, z, w], dtype=float)
+
+def target_visible_in_camera(position, orientation):
+    """Return True if the target panel overlaps the camera image."""
+
+    R_world_link = quaternion_to_rotation(orientation)
+    R_world_optical = R_world_link @ OPTICAL_TO_LINK
+
+    # Camera sensor optical center.
+    camera_position = (
+        position + R_world_link @ SENSOR_OFFSET
+    )
+
+    # Distance perpendicular to the target image plane.
+    distance = TARGET_POSITION[0] - camera_position[0]
+
+    if not (0.15 <= distance <= 1.0):
+        return False
+
+    half_width = TARGET_WIDTH / 2
+    half_height = TARGET_HEIGHT / 2
+
+    # Four target image corners in world coordinates.
+    corners_world = np.array([
+        [3.0, -half_width, TARGET_POSITION[2] - half_height],
+        [3.0, half_width, TARGET_POSITION[2] - half_height],
+        [3.0, half_width, TARGET_POSITION[2] + half_height],
+        [3.0, -half_width, TARGET_POSITION[2] + half_height],
+    ])
+
+    # Transform world coordinates into camera optical coordinates.
+    corners_camera = (
+        R_world_optical.T @
+        (corners_world - camera_position).T
+    ).T
+
+    # Reject corners behind or too close to the camera.
+    if np.any(corners_camera[:, 2] <= 0.05):
+        return False
+
+    # Camera intrinsics derived from horizontal FOV.
+    fx = CAMERA_WIDTH / (
+        2.0 * np.tan(CAMERA_HORIZONTAL_FOV / 2.0)
+    )
+
+    fy = fx
+    cx = CAMERA_WIDTH / 2.0
+    cy = CAMERA_HEIGHT / 2.0
+
+    projected = np.zeros((4, 2), dtype=np.float32)
+
+    projected[:, 0] = (
+        fx * corners_camera[:, 0] / corners_camera[:, 2] + cx
+    )
+
+    projected[:, 1] = (
+        fy * corners_camera[:, 1] / corners_camera[:, 2] + cy
+    )
+
+    frame = np.array([
+        [0, 0],
+        [CAMERA_WIDTH - 1, 0],
+        [CAMERA_WIDTH - 1, CAMERA_HEIGHT - 1],
+        [0, CAMERA_HEIGHT - 1],
+    ], dtype=np.float32)
+
+    try:
+        intersection_area, _ = cv2.intersectConvexConvex(
+            projected,
+            frame
+        )
+
+        return intersection_area > 1.0
+
+    except cv2.error:
+        return False
+
+
+def randomize_camera_pose(controller, seed=None):
+    """Generate and apply a randomized valid starting pose."""
+
+    rng = np.random.default_rng(seed)
+
+    for attempt in range(MAX_RANDOM_ATTEMPTS):
+
+        position = np.array([
+            rng.uniform(*RANDOM_X_RANGE),
+            rng.uniform(*RANDOM_Y_RANGE),
+            rng.uniform(*RANDOM_Z_RANGE),
+        ])
+
+        roll = np.deg2rad(
+            rng.uniform(*RANDOM_ROLL_RANGE)
+        )
+
+        pitch = np.deg2rad(
+            rng.uniform(*RANDOM_PITCH_RANGE)
+        )
+
+        yaw = np.deg2rad(
+            rng.uniform(*RANDOM_YAW_RANGE)
+        )
+
+        orientation = euler_to_quaternion(
+            roll,
+            pitch,
+            yaw
+        )
+
+        # Reject poses where the target image is not visible.
+        if not target_visible_in_camera(position, orientation):
+            continue
+
+        success, accepted = controller.pose_client.set_pose(
+            position,
+            orientation
+        )
+
+        if not success or not accepted:
+            raise RuntimeError(
+                "Gazebo rejected the randomized camera pose."
+            )
+
+        # Synchronize the controller's internal pose.
+        controller.position = position.copy()
+        controller.orientation = orientation.copy()
+
+        R_world_link = quaternion_to_rotation(orientation)
+
+        sensor_position = (
+            position + R_world_link @ SENSOR_OFFSET
+        )
+
+        distance = TARGET_POSITION[0] - sensor_position[0]
+
+        print("\n[RANDOMIZER] Accepted starting pose")
+        print(f"  Attempt: {attempt + 1}")
+        print(f"  Model position: {position}")
+        print(f"  Orientation [x,y,z,w]: {orientation}")
+        print(f"  Image plane distance: {distance:.3f} m")
+
+        return
+
+    raise RuntimeError(
+        f"Could not find a valid starting pose after "
+        f"{MAX_RANDOM_ATTEMPTS} attempts."
+    )
+
+def plot_velocity_history(history):
+    """Plot the six camera velocity components over time."""
+
+    if not history:
+        print("[PLOT] No velocity data recorded.")
+        return
+
+    import matplotlib
+    matplotlib.use("TkAgg")
+
+    import matplotlib.pyplot as plt
+
+    data = np.asarray(history)
+
+    time_seconds = data[:, 0]
+    velocities = data[:, 1:7]
+
+    labels = [
+        "Vx", "Vy", "Vz",
+        "Wx", "Wy", "Wz",
+    ]
+
+    units = [
+        "m/s", "m/s", "m/s",
+        "rad/s", "rad/s", "rad/s",
+    ]
+
+    fig, axes = plt.subplots(3, 2, figsize=(12, 9))
+
+    for i, ax in enumerate(axes.flat):
+        ax.plot(time_seconds, velocities[:, i])
+
+        ax.set_title(labels[i])
+        ax.set_xlabel("Time (s)")
+        ax.set_ylabel(units[i])
+        ax.grid(True)
+
+    fig.suptitle("IBVS Camera Velocity History")
+    fig.tight_layout()
+
+    plt.show(block=True)
 
 def quaternion_to_rotation(q):
     """Convert quaternion [x, y, z, w] into a 3x3 rotation matrix."""
@@ -351,7 +615,7 @@ def show_camera_comparison(
     return cv2.waitKey(1) & 0xFF
 
 def main():
-
+    args = parse_args()
     project_root = Path(__file__).resolve().parents[3]
     desired_path = project_root / "data" / "sim_goal_view.png"
 
@@ -401,23 +665,47 @@ def main():
     print("\nInitializing IBVS pipeline...")
     pipeline = IBVSPipeline(config, intrinsics)
     pipeline.set_desired(desired_bgr)
-    pipeline.start_run()
 
     print("IBVS pipeline initialized.")
 
+    # ---------------------------------------------------------
+    # Initialize Gazebo camera controller
+    # ---------------------------------------------------------
+
     print("\nInitializing Gazebo camera controller...")
+
     controller = GazeboCameraController()
     controller.wait_for_initial_pose()
 
     print(f"Velocity scale: {VELOCITY_SCALE}")
 
-    # Get the initial camera image before starting the control loop.
-    initial_frame = camera.wait_for_frame(timeout=5.0)
+    # ---------------------------------------------------------
+    # Randomize initial camera pose if requested
+    # ---------------------------------------------------------
 
-    initial_bgr = cv2.cvtColor(
-        initial_frame.rgb,
-        cv2.COLOR_RGB2BGR,
-    )
+    if args.random_pose:
+
+        print("\nRandomizing initial camera pose...")
+
+        randomize_camera_pose(
+            controller,
+            seed=args.seed
+        )
+
+        # Allow Gazebo to update the camera pose and publish
+        # an RGB-D frame from the new starting configuration.
+        time.sleep(1.0)
+
+    # ---------------------------------------------------------
+    # Start IBVS
+    # ---------------------------------------------------------
+
+    pipeline.start_run()
+
+    print("\nStarting IBVS...")
+
+    # Get the initial camera image after setting the pose.
+    initial_frame = camera.wait_for_frame(timeout=5.0)
 
     print("\nDesired and current camera views displayed.")
     print("Starting closed-loop IBVS.")
@@ -425,7 +713,8 @@ def main():
 
     frame_number = 0
     last_update_time = time.monotonic()
-
+    velocity_history = []
+    run_start_time = time.monotonic()
     try:
         while True:
 
@@ -475,6 +764,11 @@ def main():
                     f"[{frame_number:06d}] CONVERGED | "
                     f"error = {result.patch_error:.3f} patches"
                 )
+
+                velocity_history.append([
+                    time.monotonic() - run_start_time,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                ])
                 break
 
             if not result.valid:
@@ -499,6 +793,11 @@ def main():
                     f"[{frame_number:06d}] INVALID | "
                     f"holding camera | {result.reason}"
                 )
+
+                velocity_history.append([
+                    time.monotonic() - run_start_time,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                ])
                 continue
 
             velocity = (
@@ -510,6 +809,11 @@ def main():
 
             # Reduce the pipeline command for the first closed-loop test.
             velocity *= VELOCITY_SCALE
+
+            velocity_history.append([
+                time.monotonic() - run_start_time,
+                *velocity.copy()
+            ])
 
             controller.move(velocity, dt)
 
@@ -527,6 +831,10 @@ def main():
         pipeline.reset()
         print("IBVS pipeline stopped.")
         controller.close()
+        cv2.destroyAllWindows()
+
+        if args.plot:
+            plot_velocity_history(velocity_history)
 
 
 if __name__ == "__main__":
