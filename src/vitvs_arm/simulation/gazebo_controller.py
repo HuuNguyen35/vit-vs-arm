@@ -47,8 +47,8 @@ OPTICAL_TO_LINK = np.array([
 # Conservative initial motion settings.
 VELOCITY_SCALE = 1.0
 MAX_DT = 0.1
-MAX_LINEAR_STEP = 0.01       # meters per update
-MAX_ANGULAR_STEP = 0.05      # radians per update
+MAX_LINEAR_STEP = 0.001       # meters per update
+MAX_ANGULAR_STEP = 0.005      # radians per update
 
 # Model-origin workspace limits in world coordinates.
 X_LIMITS = (-0.5, 2.35)
@@ -459,6 +459,7 @@ def main():
                 color_bgr,
                 result.desired_px,
                 result.current_px,
+                result.valid_mask,
             )
 
             if key == ord("q"):
